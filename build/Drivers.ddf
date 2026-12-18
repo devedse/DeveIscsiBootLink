@@ -1,0 +1,13 @@
+.OPTION EXPLICIT
+.Set Cabinet=ON
+.Set Compress=ON
+.Set CompressionType=MSZIP
+.Set CabinetNameTemplate=Drivers.cab
+.Set DiskDirectoryTemplate=output
+.Set MaxDiskSize=0
+.Set MaxCabinetSize=0
+.Set DestinationDir=DeveIscsiBootLink
+DeveIscsiBootLink\DeveIscsiBootLink.inf
+DeveIscsiBootLink\DeveIscsiBootLink.sys
+DeveIscsiBootLink\DeveIscsiBootLink.pdb
+DeveIscsiBootLink\DeveIscsiBootLink.cat

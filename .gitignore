@@ -1,0 +1,14 @@
+.tools/
+.packages/
+.vs/
+artifacts/
+*.user
+*.pfx
+*.p12
+*.key
+*.cer
+*.cab
+*.zip
+*.sys
+*.cat
+*.pdb

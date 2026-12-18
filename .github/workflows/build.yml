@@ -1,0 +1,31 @@
+name: Windows driver
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  driver:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    env:
+      VERSION: 0.1.${{ github.run_number }}.${{ github.run_attempt }}
+      CONFIGURATION: ${{ matrix.configuration }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build, verify and package with the WDK
+        shell: pwsh
+        run: ./build/Build.ps1 -Configuration $env:CONFIGURATION -Version $env:VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DeveIscsiBootLink-${{ env.VERSION }}-x64-${{ matrix.configuration }}
+          path: artifacts/out/${{ matrix.configuration }}/${{ env.VERSION }}/*
+          if-no-files-found: error

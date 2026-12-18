@@ -1,0 +1,41 @@
+; Primitive driver package. No class-wide or automatic attachment.
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=01/01/2026,0.1.0.0
+CatalogFile=DeveIscsiBootLink.cat
+PnpLockdown=1
+
+[DefaultInstall.NTamd64]
+CopyFiles=DriverCopy
+
+[DefaultInstall.NTamd64.Services]
+AddService=DeveIscsiBootLink,,BootLinkService
+
+[DefaultInstall.NTamd64.Wdf]
+KmdfService=DeveIscsiBootLink,BootLinkWdf
+
+[BootLinkWdf]
+KmdfLibraryVersion=1.33
+
+[BootLinkService]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=0
+ErrorControl=1
+ServiceBinary=%13%\DeveIscsiBootLink.sys
+LoadOrderGroup=PnP Filter
+
+[DestinationDirs]
+DriverCopy=13
+[DriverCopy]
+DeveIscsiBootLink.sys
+[SourceDisksNames]
+1=%Provider%,,,
+[SourceDisksFiles]
+DeveIscsiBootLink.sys=1
+[Strings]
+Provider="Devedse"
+ServiceName="Deve iSCSI Boot Link"
