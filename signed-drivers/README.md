@@ -5,7 +5,7 @@ Center). The newest set is what a Stable release ships. CI never signs anything 
 
 ```
 signed-drivers/
-  0.2.25.1/                            the driver's version: the CI build its package came from
+  1.0.25.0/                            the driver's four-part version: the CI build its package came from
     Signed_1152921505702726989.zip     exactly as Partner Center returned it
     NOTES.md                           optional: submission, return and checks
 ```
@@ -14,11 +14,12 @@ signed-drivers/
 
 1. **Pick the build.** Every CI build attaches its unsigned driver package to its GitHub release:
    `DeveIscsiBootLink-<version>-x64-attestation-unsigned.cab`, with its manifest (`.json`) beside it. Use a master
-   build (tag `<version>-beta`) whose driver the maintainers agreed to ship and that passed hardware qualification
+   build (tag `1.0.N-beta`, driver version `1.0.N.0`) whose driver the maintainers agreed to ship and that passed hardware qualification
    (docs/Lab.md).
 2. **Have it signed.** Submit that CAB in Partner Center (attestation signing, test-signing options unchecked) and
    download the signed result. Never submit the Lab ZIP.
-3. **Commit it.** Create `signed-drivers/<version>/` with that `<version>`, put the downloaded zip in it unchanged,
+3. **Commit it.** Create `signed-drivers/<version>/` with that four-part `<version>` (for tag `1.0.25-beta`:
+   `signed-drivers/1.0.25.0/`), put the downloaded zip in it unchanged,
    and push to master. The push builds only the usual beta release; it never builds a Stable one.
 4. **Release it.** When you want the Stable release, run the workflow by hand on master: Actions,
    "GitHubActionsBuilds", Run workflow, branch `master`, tick *signed_release*. That run builds the Stable release
@@ -50,7 +51,7 @@ Actions artifact while it is kept). `build/Import-Signed.ps1` then refuses to pa
 
 ## Rules
 
-- One folder per driver version, named exactly like the version (`0.2.25.1`, no leading zeros). Only the zip and
+- One folder per driver version, named exactly like the four-part version (`1.0.25.0`, no leading zeros). Only the zip and
   optional `.md` notes belong in it.
 - Commit only sets the maintainers approved for release. A signed kernel driver cannot be withdrawn once it is
   published.

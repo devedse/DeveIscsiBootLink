@@ -27,22 +27,33 @@ jobs:
       cancel-in-progress: false
     outputs:
       version: ${{ steps.version.outputs.version }}
+      display: ${{ steps.version.outputs.display }}
     steps:
+      # The 1.0 line has its own counter (tag v1-build-number-N), so it starts at 1.0.1.
       - name: Generate build number
         id: buildnumber
         uses: onyxmueller/build-tag-number@eab99bb956086490d1aa6b747dc265b5776e8eae # v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Compose the four-part driver version
+          prefix: v1
+      # Every build is 1.0.<build number>. Windows needs four parts in the driver (DriverVer, FileVersion): the fourth is
+      # 0, or the re-run attempt so a re-run never reuses a version. Tags and release names use the short form
+      # (1.0.7, or 1.0.7.1 for a re-run); files keep the four-part version.
+      - name: Compose the driver version
         id: version
         env:
           BUILD_NUMBER: ${{ steps.buildnumber.outputs.build_number }}
-        # 0.2: the earlier per-run versions went up to 0.1.9.1, so a fresh counter must not number below them.
         run: |
           test -n "$BUILD_NUMBER"
           test "$BUILD_NUMBER" -le 65535
-          test "$GITHUB_RUN_ATTEMPT" -le 65535
-          echo "version=0.2.${BUILD_NUMBER}.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          revision=$((GITHUB_RUN_ATTEMPT - 1))
+          test "$revision" -le 65535
+          echo "version=1.0.${BUILD_NUMBER}.${revision}" >> "$GITHUB_OUTPUT"
+          if [ "$revision" = 0 ]; then
+            echo "display=1.0.${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          else
+            echo "display=1.0.${BUILD_NUMBER}.${revision}" >> "$GITHUB_OUTPUT"
+          fi
   contracts:
     runs-on: ubuntu-latest
     steps:
@@ -138,6 +149,7 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.generate_version_number.outputs.version }}
+      DISPLAY_VERSION: ${{ needs.generate_version_number.outputs.display }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -154,13 +166,13 @@ jobs:
           # Test-signed builds are pre-releases: master is beta, other branches alpha. Stable releases come only
           # from the signed jobs below, started by hand (signed-drivers/README.md).
           if [ "$BRANCH" = master ]; then
-            echo "tag=$VERSION-beta" >> "$GITHUB_OUTPUT"
-            echo "name=DeveIscsiBootLink $VERSION beta — test-signed" >> "$GITHUB_OUTPUT"
+            echo "tag=$DISPLAY_VERSION-beta" >> "$GITHUB_OUTPUT"
+            echo "name=DeveIscsiBootLink $DISPLAY_VERSION beta — test-signed" >> "$GITHUB_OUTPUT"
           else
             # Same build counter as master; the branch suffix keeps tags unique.
             slug=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._-' '-')
-            echo "tag=$VERSION-alpha-$slug" >> "$GITHUB_OUTPUT"
-            echo "name=DeveIscsiBootLink $VERSION alpha ($BRANCH) — test-signed" >> "$GITHUB_OUTPUT"
+            echo "tag=$DISPLAY_VERSION-alpha-$slug" >> "$GITHUB_OUTPUT"
+            echo "name=DeveIscsiBootLink $DISPLAY_VERSION alpha ($BRANCH) — test-signed" >> "$GITHUB_OUTPUT"
           fi
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -221,6 +233,7 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.generate_version_number.outputs.version }}
+      DISPLAY_VERSION: ${{ needs.generate_version_number.outputs.display }}
       DRIVER_VERSION: ${{ needs.signed_release.outputs.driverVersion }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -232,9 +245,9 @@ jobs:
         run: sha256sum -c SHA256SUMS.txt
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ env.VERSION }}
+          tag_name: ${{ env.DISPLAY_VERSION }}
           target_commitish: ${{ github.sha }}
-          name: DeveIscsiBootLink ${{ env.VERSION }} (driver ${{ env.DRIVER_VERSION }})
+          name: DeveIscsiBootLink ${{ env.DISPLAY_VERSION }} (driver ${{ env.DRIVER_VERSION }})
           draft: false
           prerelease: false
           make_latest: true

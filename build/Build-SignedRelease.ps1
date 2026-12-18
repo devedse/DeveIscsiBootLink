@@ -30,7 +30,7 @@ function Get-SignedDriverSet([string]$Directory)
         throw "There is no $Directory folder."
     }
     $folders = @(Get-ChildItem -LiteralPath $Directory -Directory -Force)
-    # Written exactly as [version] writes it, so 0.2.01.1 and 0.2.1.1 cannot both exist.
+    # Written exactly as [version] writes it, so 1.0.01.0 and 1.0.1.0 cannot both exist.
     $misnamed = @($folders | Where-Object { $_.Name -notmatch '^\d+\.\d+\.\d+\.\d+$' -or ([version]$_.Name).ToString() -cne $_.Name })
     if ($misnamed.Count)
     {
@@ -60,7 +60,12 @@ function Get-Submission([string]$Version, [string]$Repository, [string]$Destinat
     $manifest = Join-Path $Destination "$label.json"
     $cab = Join-Path $Destination "$label.cab"
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-    $tags = @(& gh release list -R $Repository --limit 1000 --json tagName --jq '.[].tagName' | Where-Object { $_ -ceq $Version -or $_.StartsWith("$Version-", [StringComparison]::Ordinal) })
+    # Release tags use the short form of a 1.0.N.0 version (1.0.N-beta); a re-run keeps all four parts.
+    $parsed = [version]$Version
+    $forms = @($Version) + @(if ($parsed.Revision -eq 0) { $parsed.ToString(3) })
+    $tags = @(& gh release list -R $Repository --limit 1000 --json tagName --jq '.[].tagName' | Where-Object {
+            $tag = $_
+            @($forms | Where-Object { $tag -ceq $_ -or $tag.StartsWith("$_-", [StringComparison]::Ordinal) }).Count })
     if ($LASTEXITCODE)
     {
         throw "Cannot list the releases of $Repository (gh exit $LASTEXITCODE)."
