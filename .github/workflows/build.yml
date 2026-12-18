@@ -32,12 +32,18 @@ jobs:
           persist-credentials: false
       - name: Check deployment contract
         shell: pwsh
-        run: ./tests/Plan.ps1
+        run: |
+          ./tests/Plan.ps1
+          ./tests/Registration.ps1
       - name: Build, verify and package with the WDK
         shell: pwsh
         run: |
           $lab = $env:CONFIGURATION -eq 'Release' -and $env:GITHUB_REF -eq 'refs/heads/master'
           ./build/Build.ps1 -Configuration $env:CONFIGURATION -Version $env:VERSION -Lab:$lab
+      - name: Exercise offline lab installation under Windows PowerShell 5.1
+        if: matrix.configuration == 'Release' && github.ref == 'refs/heads/master'
+        shell: powershell
+        run: ./tests/Package.ps1 -LabZip "artifacts/out/Release/$env:VERSION/DeveIscsiBootLink-$env:VERSION-x64-Lab.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: DeveIscsiBootLink-${{ env.VERSION }}-x64-${{ matrix.configuration }}
