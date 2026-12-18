@@ -6,6 +6,12 @@ param([Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$Outpu
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $name = 'DeveIscsiBootLink'
+# Inf2Cat lowercases the name on Windows. Linux image injectors use exact ZIP paths.
+$catalog = Get-ChildItem -LiteralPath "$Stage/driver" -File | Where-Object Name -eq "$name.cat"
+if ($catalog.Name -cne "$name.cat") {
+    Move-Item -LiteralPath $catalog.FullName -Destination "$Stage/driver/catalog.tmp"
+    Move-Item -LiteralPath "$Stage/driver/catalog.tmp" -Destination "$Stage/driver/$name.cat"
+}
 Copy-Item "$root/deploy","$root/docs" $Stage -Recurse
 Copy-Item "$root/LICENSE","$root/README.md" $Stage
 $files = foreach ($ext in 'sys','inf','cat','pdb') {

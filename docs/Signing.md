@@ -12,3 +12,13 @@ On master a separate copy of the same Release binary receives a disposable, none
 4. Any binary or INF change needs a separate submission. Keep QueueCache and this filter independent.
 
 The WDK imports, NuGet restore, symbol and PE/catalog checks are adapted from [QueueCache](https://github.com/devedse/QueueCache/tree/93be434) under its MIT license. No QueueCache driver code, certificate, company identity or binaries are bundled.
+
+## Verify returned files on Windows
+
+Use a clean checkout containing the submission commit. Keep the original unsigned CAB and matching JSON together. Obtain the expected SHA-256 of the entire returned ZIP from the publisher over a trusted channel.
+
+```powershell
+./build/Import-Signed.ps1 -Manifest $originalManifest -SignedZip $partnerCenterZip -ExpectedZipSha256 $publisherHash
+```
+
+The importer verifies the source history, original CAB hashes, returned archive hash, unchanged INF and Authenticode image digest, PDB identity, expected signer, kernel policy and catalog membership. Only a passing return produces a Microsoft ZIP and evidence JSON under artifacts/returned. It does not publish or install the result. Review unexpected changes with the publisher. The positive Microsoft-return case requires a real submission. CI uses the test-signed ZIP as a negative control.

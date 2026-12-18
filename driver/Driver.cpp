@@ -123,15 +123,16 @@ static bool PagingPermitted(PDEVICE_OBJECT pdo, ULONG which)
         return false;
     }
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"ExcludeFromPagingPath");
-    KEY_VALUE_PARTIAL_INFORMATION value = {};
+    alignas(KEY_VALUE_PARTIAL_INFORMATION) UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)] = {};
+    auto value = reinterpret_cast<PKEY_VALUE_PARTIAL_INFORMATION>(buffer);
     ULONG bytes = 0;
-    status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, &value, sizeof(value), &bytes);
+    status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, value, sizeof(buffer), &bytes);
     ZwClose(key);
     if (status == STATUS_OBJECT_NAME_NOT_FOUND) return true;
-    if (!NT_SUCCESS(status) || value.Type != REG_DWORD || value.DataLength != sizeof(ULONG))
+    if (!NT_SUCCESS(status) || value->Type != REG_DWORD || value->DataLength != sizeof(ULONG))
         return false;
     ULONG excluded;
-    RtlCopyMemory(&excluded, value.Data, sizeof(excluded));
+    RtlCopyMemory(&excluded, value->Data, sizeof(excluded));
     return excluded == 0;
 }
 

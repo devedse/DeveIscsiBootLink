@@ -67,9 +67,28 @@ jobs:
           name: DeveIscsiBootLink-${{ env.VERSION }}-x64-${{ matrix.configuration }}
           path: artifacts/out/${{ matrix.configuration }}/${{ env.VERSION }}/*
           if-no-files-found: error
+  package:
+    if: github.ref == 'refs/heads/master'
+    needs: [contracts, driver]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 0.1.${{ github.run_number }}.${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: DeveIscsiBootLink-${{ env.VERSION }}-x64-Release
+          path: release
+      - name: Validate the published paths and hashes on a case-sensitive filesystem
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          python3 ../tests/VerifyPackage.py "$GITHUB_SHA"
   prerelease:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_lab && github.ref == 'refs/heads/master'
-    needs: [contracts, driver]
+    needs: [package]
     runs-on: ubuntu-latest
     permissions:
       contents: write

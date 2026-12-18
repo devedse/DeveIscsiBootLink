@@ -68,7 +68,12 @@ try {
     if ($Action -eq 'Install' -and !(Test-Path -LiteralPath $destination)) {
         $temp = "$destination.$mount.tmp"
         try {
-            [IO.File]::Copy($source, $temp, $false)
+            $file = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+            try {
+                $bytes = [IO.File]::ReadAllBytes($source)
+                $file.Write($bytes, 0, $bytes.Length)
+                $file.Flush($true)
+            } finally { $file.Dispose() }
             if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ine $hash) { throw 'Staged binary mismatch.' }
             [IO.File]::Move($temp, $destination)
         } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
