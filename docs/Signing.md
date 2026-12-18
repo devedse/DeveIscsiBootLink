@@ -2,7 +2,7 @@
 
 The Release pipeline builds the x64 SYS once. Its pristine bytes, matching PDB, stamped INF and unsigned CAT are packaged in the attestation CAB. The JSON next to the CAB records their hashes, commit and version. The build reopens the CAB with 7-Zip, checks every hash and verifies PDB identity. No one has submitted this package to Microsoft.
 
-On master a separate copy of the same Release binary receives a disposable, nonexportable test signature. Inf2Cat runs again over that file before signing the lab catalog. The pipeline checks PE equivalence and catalog membership, exports only the public certificate and deletes the private key. The lab ZIP is for a preconfigured isolated test machine only. It cannot run on an ordinary production Secure Boot machine. No script changes trust policy, test mode, Secure Boot or BitLocker settings.
+On branch pushes and manual builds a separate copy of the same Release binary receives a disposable, nonexportable test signature. Inf2Cat runs again over that file before signing the lab catalog. The pipeline checks PE equivalence and catalog membership, exports only the public certificate and deletes the private key. The lab ZIP is for a preconfigured isolated test machine only. It cannot run on an ordinary production Secure Boot machine. No script changes trust policy, test mode, Secure Boot or BitLocker settings.
 
 ## Publisher handoff
 

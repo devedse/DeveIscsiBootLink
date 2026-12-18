@@ -1,24 +1,24 @@
 # Laptop lab handoff
 
-The first goal is to **prove identity in Observe mode**. Keep the known-good NIC-active service and existing NIC driver, original Intel IPF filter, power settings and iSCSI timeouts unchanged. Start with a baseline without this filter. Use private host-side logs. Do not edit the production target or the only copy of a working system.
+Use an isolated, recoverable copy. Keep the known-good NIC-active service and existing NIC driver, original Intel IPF filter, power settings and iSCSI timeouts unchanged. Start with the existing baseline evidence. For an image with established device identities the next measured run can use Linked directly. Keep host-side logs private. Do not edit the production target or the only copy of a working system.
 
 ## Preconditions
 
 - Use a disposable, isolated x64 Windows 11 client with a verified fallback boot and an independent restorable snapshot. Keep the BitLocker recovery path. Make sure a debugger and host-side traces are working before changing the boot image.
 - Use an already configured lab environment that accepts this test signature. A test signature alone does not make the SYS production-trusted. No installer step changes the system trust store or code integrity policy. If the machine cannot load the test package, stop before registering the boot filter.
-- Obtain the Release artifact from a trusted master run. Check the lab ZIP SHA-256 against the recorded build output before running any scripts. The included manifest checks file consistency, not the authenticity of the outer archive. Keep the exact ZIP, profile and previous image for recovery.
-- Connect the intended USB NIC to its normal port. A change in the device instance, iSCSI disk, port, interface name or Windows installation requires a fresh capture. Do not reuse the example identifiers in the tests.
+- Obtain the Release artifact from a trusted run of the reviewed commit. Check the lab ZIP SHA-256 against the recorded build output before running any scripts. The included manifest checks file consistency, not the authenticity of the outer archive. Keep the exact ZIP, profile and previous image for recovery.
+- Connect the intended USB NIC to its normal port. A change in the device instance, iSCSI disk, parent iSCSI adapter, port, interface name or Windows installation requires a fresh capture. Do not reuse the example identifiers in the tests.
 
 ## Capture on the working laptop
 
-From the extracted package root, run elevated native x64 Windows PowerShell. Use an existing local folder for the private profile. This command queries the single boot iSCSI TCP connection and the physical adapter owning its local IP. It does not configure the driver.
+From the extracted package root, run elevated native x64 Windows PowerShell. Use an existing local folder for the private profile. This command queries the disk parent, single boot iSCSI TCP connection and physical NIC owning its local IP. It does not configure the driver.
 
 ```powershell
 .\deploy\Get-BootLinkProfile.ps1 -OutFile .\boot-profile.json
 Get-Content .\boot-profile.json
 ```
 
-Check the disk and USB VID/PID against Device Manager and the lab boot path. If discovery cannot establish one unambiguous active connection, leave the image unchanged. Transfer the profile securely to the offline operator. The profile contains device identifiers.
+Check the schema 2 profile, disk, parent adapter and USB VID/PID against Device Manager and the lab boot path. If discovery cannot establish one unambiguous active connection, leave the image unchanged. Transfer the profile securely to the offline operator. The profile contains device identifiers.
 
 ## Install on an offline snapshot
 
@@ -27,32 +27,30 @@ Disconnect the lab initiator and confirm exclusive access. On a separate Windows
 ```powershell
 $image = @{ WindowsDirectory='E:\Windows'; Profile='.\boot-profile.json'; DisposableSnapshot=$true }
 .\deploy\Set-OfflineBootLink.ps1 @image -Action Inspect
-.\deploy\Set-OfflineBootLink.ps1 @image -Action Install -Mode Observe -AllowLab -WhatIf
-.\deploy\Set-OfflineBootLink.ps1 @image -Action Install -Mode Observe -AllowLab
+.\deploy\Set-OfflineBootLink.ps1 @image -Action Install -Mode Linked -AllowLab -WhatIf
+.\deploy\Set-OfflineBootLink.ps1 @image -Action Install -Mode Linked -AllowLab
 .\deploy\Set-OfflineBootLink.ps1 @image -Action Inspect
 ```
 
-Expect mode 1, the service present and one DeveIscsiBootLink entry on the selected disk. Keep other filters intact. Confirm the hive unloaded, flush and cleanly dismount the copy before connecting the initiator. Do not run PnPUtil on the INF as an additional installation method.
+Expect mode 2, schema 2, the service present and one `DeveIscsiBootLink` entry in each of `UpperFilters` (disk) and `AdapterUpperFilters` (adapter). Observe is available for identity diagnostics only. Confirm that the hive unloaded, flush and cleanly dismount before connecting the initiator. Do not install the INF as an additional registration step.
 
-## Trial sequence
+## Check the candidate
 
-1. Cold boot the copy with host-side kernel debugging ready. In WinDbg, use the matching PDB, `lm m DeveIscsiBootLink`, `!devstack` on the selected disk and NIC, and the IHVDRIVER debug print channel. Check for `DeveIscsiBootLink: observe only, verified pair`. A successful boot alone can mean pass-through. Stop if pairing failed or you cannot verify the selected devices.
-2. Measure restart and full shutdown in Observe. Reattach offline and repeat Install with `-Mode Linked`. Verify `USB dependency registered` and `reported PowerRelations`. Correlate accepted disk usage notifications with real NIC usage requests, counts and lower-stack status.
-3. On a fresh copy, compare Linked with `-Mode BootPaging` only after confirming the initiator does not already issue its own equivalent hold. Require exactly one successful `boot paging add` per hardware start. Check that repeated logins and D0 cycles do not accumulate references. Test normal stop and unwind only where the system can survive removal. A surprise removal is not a safe live test on the only boot path.
-4. Repeat the original control. Keep the early-disconnect workaround fixed until the late ordering effect is clear. Only then evaluate the early Modern Standby issue separately. A difference between Observe and Linked could also reflect the open NIC target. Comparing Linked and BootPaging isolates the extra request.
-5. On isolated expendable media, verify suspend/resume, battery and lid behavior, a Windows update restart, failure to locate a target, nonmatching hardware, lower-stack rejection, and targeted Driver Verifier runs with a recovery path. Repeat successful cases without the debugger. Do not enable broad verifier settings on a production boot image.
-
-For each run record elapsed time from shutdown entry to reset, disk usage type and completion, last acknowledged data/flush operation, iSCSI logout or retries, TCP FIN or loss, NIC S5/D3, USB hub/controller power, and Intel UMDF completion. Correlate host and target clocks. Stop on storage errors, a new crash, stuck usage count, loss of a special file, or failed I/O. A fast reset without confirmed storage completions is a failure.
+1. Capture the target traffic and session identity for the boot disk. Distinguish the Windows connection from the iPXE and deployment connections. Keep raw disk traffic private.
+2. On an instrumented boot check the expected SYS version and both `disk usage dependency` and `adapter usage dependency` success records. Look for `reported disk PowerRelations` and `reported adapter PowerRelations`. A usable desktop alone can also mean pass-through. Check the real NIC boot and paging statuses and the active pagefile.
+3. For the timing check, use a normal restart without the debugger. Confirm successful final writes and SYNCHRONIZE CACHE, then a Windows Logout Request for the session, a successful Logout Response and prompt target cleanup. Record the session identity, TCP close, kernel shutdown duration and packet loss. A debugger message alone cannot establish logout. Stop on storage errors, a missing pagefile, new hangs or a crash.
+4. Before wider use, qualify full shutdown, Modern Standby, lid and battery behavior, Windows Update, incorrect profiles, dependency rejection, targeted Driver Verifier and recovery on expendable images. Never force-remove a live boot NIC.
 
 ## Undo
 
-Reattach the offline copy on the recovery host and reuse the original profile and package.
+Use this version's installer and the matching schema 2 profile even when removing the earlier experimental build. **The old disk-only removal script can strand a boot filter on the iSCSI adapter.** Inspect the exact offline image on the recovery host.
 
 ```powershell
+.\deploy\Set-OfflineBootLink.ps1 @image -Action Inspect
 .\deploy\Set-OfflineBootLink.ps1 @image -Action Remove
 .\deploy\Set-OfflineBootLink.ps1 @image -Action Inspect
 ```
 
-Removal first turns off the mode and detaches only this disk filter. It removes the owned service in the selected control set. The SYS remains on disk because other control sets may still reference it. Restore the original snapshot for a byte-for-byte rollback or a version switch. Never delete or disable a boot filter service while a filter list still refers to it.
+Removal disables pairing, removes just this filter from both lists, verifies them and then deletes the service from the selected control set. The SYS remains for other control sets. Removal can be retried if the first detach was interrupted. The current tool can remove schema 1 disk-only or experimental two-device registrations when the stored identities agree with a newly captured schema 2 profile. It refuses to overwrite an older or different SYS. Use a clean snapshot for a version switch.
 
-If the machine cannot boot, disconnect it from the test target and revert to the pre-install snapshot. If investigating a failed edit, first preserve the failed copy. Inspect SYSTEM\\Select and the disk instance's UpperFilters in each relevant control set. Remove only DeveIscsiBootLink from that list before touching its service. If the hive cannot be unloaded or actual ownership is unclear, discard the copy. Never attach a second writer.
+If the machine cannot boot or ownership is uncertain, disconnect it from the test target and revert to the pre-install snapshot. Preserve the failed copy if needed. Review `SYSTEM\Select` and both instances' `UpperFilters` in each relevant control set. Never delete or disable a driver service while either filter list references it. Never attach a second writer.

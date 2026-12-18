@@ -10,7 +10,7 @@ function Set-DeviceFilters([Microsoft.Win32.RegistryKey]$Device, [string[]]$Filt
     if ($Filters.Count) { $Device.SetValue('UpperFilters', $Filters, 'MultiString') }
     else { $Device.DeleteValue('UpperFilters', $false) }
     $Device.Flush()
-    if ((@(Get-DeviceFilters $Device) -join "\0") -cne ($Filters -join "\0")) {
+    if ((@(Get-DeviceFilters $Device) -join [char]0) -cne ($Filters -join [char]0)) {
         throw "Filter verification failed on $($Device.Name)"
     }
 }
@@ -116,6 +116,8 @@ function Set-BootLinkRegistration {
                     @($adapterFilters | Where-Object { $_ -ieq $name }).Count -ne 1) {
                     throw 'Existing registration differs or is incomplete. Remove it before installing.'
                 }
+                $parameters.SetValue('Mode', $Plan.parameters.Mode, 'DWord')
+                $parameters.Flush()
             } else {
                 $service = $control.CreateSubKey($servicePath)
                 try {
@@ -133,9 +135,15 @@ function Set-BootLinkRegistration {
                     $service.Flush()
                     Set-DeviceFilters $disk @(Get-BootLinkFilters $filters $true)
                     Set-DeviceFilters $adapter @(Get-BootLinkFilters $adapterFilters $true)
+                    $parameters.SetValue('Mode', $Plan.parameters.Mode, 'DWord')
+                    $parameters.Flush()
                 } catch {
                     # Delete a newly created service only after BOTH restorations
                     # succeeded. On rollback failure retain the service and SYS.
+                    if ($parameters) {
+                        $parameters.SetValue('Mode', 0, 'DWord')
+                        $parameters.Flush()
+                    }
                     Set-DeviceFilters $adapter $adapterFilters
                     Set-DeviceFilters $disk $filters
                     if ($parameters) { $parameters.Dispose(); $parameters = $null }
@@ -147,8 +155,6 @@ function Set-BootLinkRegistration {
                 }
             }
             $currentMode = $Plan.parameters.Mode
-            $parameters.SetValue('Mode', $currentMode, 'DWord')
-            $parameters.Flush()
             $schema = 2
         } elseif ($Action -eq 'Remove' -and $service) {
             $parameters.SetValue('Mode', 0, 'DWord')
