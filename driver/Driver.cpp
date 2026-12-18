@@ -49,6 +49,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Link, GetLink)
 // the NIC up through the adapter's power-down (where the initiator sends its logout).
 static KSPIN_LOCK AdapterGuard;
 static WDFDEVICE Adapter;
+static void SetAdapterRelation(PDEVICE_OBJECT nic, PCSTR action);
 
 static void Trace(PCSTR action, NTSTATUS status)
 {
