@@ -35,6 +35,7 @@ struct Link
     WDFIOTARGET target;
     PDEVICE_OBJECT published;
     bool lost;
+    bool releaseFailed;
     BootHold hold;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Link, GetLink)
@@ -108,6 +109,30 @@ static bool GuidMatches(PDEVICE_OBJECT pdo, const DEVPROPKEY& property, const GU
     return NT_SUCCESS(IoGetDevicePropertyData(pdo, &property, LOCALE_NEUTRAL, 0,
         sizeof(actual), &actual, &bytes, &type)) && type == DEVPROP_TYPE_GUID &&
         bytes == sizeof(actual) && RtlEqualMemory(&actual, &expected, sizeof(actual));
+}
+
+// A captured profile can outlive a driver update. Recheck the live NIC's
+// hardware and software keys and treat unreadable or malformed policy as a veto.
+static bool PagingPermitted(PDEVICE_OBJECT pdo, ULONG which)
+{
+    HANDLE key;
+    NTSTATUS status = IoOpenDeviceRegistryKey(pdo, which, KEY_QUERY_VALUE, &key);
+    if (!NT_SUCCESS(status))
+    {
+        Trace("NIC registry open", status);
+        return false;
+    }
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"ExcludeFromPagingPath");
+    KEY_VALUE_PARTIAL_INFORMATION value = {};
+    ULONG bytes = 0;
+    status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, &value, sizeof(value), &bytes);
+    ZwClose(key);
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return true;
+    if (!NT_SUCCESS(status) || value.Type != REG_DWORD || value.DataLength != sizeof(ULONG))
+        return false;
+    ULONG excluded;
+    RtlCopyMemory(&excluded, value.Data, sizeof(excluded));
+    return excluded == 0;
 }
 
 // Consult the lower disk stack, independent of the installer's bus check.
@@ -234,9 +259,12 @@ static void Unlink(WDFDEVICE device, WDFIOTARGET removed)
     {
         WdfDeviceRemoveDependentUsageDeviceObject(device, pdo);
         IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(device), PowerRelations);
-        hold.Stop(removed != nullptr, [pdo](bool add) { return SetPaging(pdo, add); });
+        const bool released = hold.Stop(removed != nullptr, [pdo](bool add) { return SetPaging(pdo, add); });
+        // Only ReleaseHardware issues the balancing IRP. PnP serializes it
+        // with PrepareHardware, so an unsuccessful removal blocks another add.
+        if (!released) link->releaseFailed = true;
         ObDereferenceObject(pdo);
-        Trace(removed ? "NIC removed, link lost" : "detached", STATUS_SUCCESS);
+        Trace(removed ? "NIC removed, link lost" : "detached", released ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
     }
 }
 
@@ -302,6 +330,13 @@ static bool Establish(WDFDEVICE device, const Config& config)
 
     const bool selectedNic = pdo != disk && InstanceMatches(pdo, config.nic);
     const bool usb = selectedNic && GuidMatches(pdo, DEVPKEY_Device_BusTypeGuid, UsbBus);
+    if (usb && (!PagingPermitted(pdo, PLUGPLAY_REGKEY_DRIVER) ||
+                !PagingPermitted(pdo, PLUGPLAY_REGKEY_DEVICE)))
+    {
+        Trace("NIC paging excluded or policy unreadable", STATUS_ACCESS_DENIED);
+        ObDereferenceObject(pdo);
+        return false;
+    }
     if (!CanLink(config.mode, selectedDisk, iscsi, selectedNic, usb))
     {
         Trace(usb ? "observe only, verified pair" : "NIC identity or USB bus mismatch",
@@ -350,6 +385,11 @@ _Use_decl_annotations_
 NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST, WDFCMRESLIST)
 {
     // Once per hardware start, not on each D0 transition or iSCSI reconnect.
+    if (GetLink(device)->releaseFailed)
+    {
+        Trace("unbalanced previous boot usage, restart required", STATUS_UNSUCCESSFUL);
+        return STATUS_SUCCESS;
+    }
     auto config = static_cast<Config*>(ExAllocatePool2(POOL_FLAG_PAGED, sizeof(Config), Tag));
     if (config)
     {

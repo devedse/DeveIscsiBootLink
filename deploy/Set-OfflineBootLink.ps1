@@ -41,6 +41,10 @@ if ($Action -eq 'Install') {
     $signature = Get-AuthenticodeSignature -LiteralPath $source
     if (!$signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ine $info.signerThumbprint -or
         $signature.Status -eq 'HashMismatch') { throw 'Unexpected driver signature.' }
+    if ($info.signing -eq 'Lab' -and ($signature.SignerCertificate.Subject -notlike 'CN=DeveIscsiBootLink disposable lab *' -or
+        (Get-FileHash -LiteralPath "$package\Lab.cer" -Algorithm SHA1).Hash -ine $info.signerThumbprint)) {
+        throw 'Lab certificate does not match the disposable signer.'
+    }
     if ($info.signing -eq 'Microsoft' -and ($signature.Status -ne 'Valid' -or
         $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Windows Hardware Compatibility Publisher(,|$)')) {
         throw 'Microsoft signature validation failed.'
