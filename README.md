@@ -1,6 +1,6 @@
 # DeveIscsiBootLink
 
-[![Windows driver](https://github.com/devedse/DeveIscsiBootLink/actions/workflows/build.yml/badge.svg)](https://github.com/devedse/DeveIscsiBootLink/actions/workflows/build.yml)
+[![GitHubActionsBuilds](https://github.com/devedse/DeveIscsiBootLink/actions/workflows/githubactionsbuilds.yml/badge.svg)](https://github.com/devedse/DeveIscsiBootLink/actions/workflows/githubactionsbuilds.yml)
 
 A Windows x64 KMDF upper filter for an iSCSI boot disk and its parent Microsoft iSCSI adapter. Both depend on one USB Ethernet interface. The goal is to keep the NIC powered for the disk's final cache flush and the adapter's iSCSI logout.
 
@@ -8,7 +8,7 @@ A Windows x64 KMDF upper filter for an iSCSI boot disk and its parent Microsoft 
 
 ## Start here
 
-Use the Release artifact from [Windows driver](https://github.com/devedse/DeveIscsiBootLink/actions/workflows/build.yml) for the exact reviewed commit. Verify the downloaded ZIP against the trusted build output and extract the inner `*-x64-Lab.zip`. Follow [Lab deployment and recovery](docs/Lab.md) before making any change. The lab artifact requires an already configured test-signing environment.
+Every pushed build is published as a [GitHub prerelease](https://github.com/devedse/DeveIscsiBootLink/releases): `<version>-beta` from master, `<version>-alpha-<branch>` from other branches. Take the `*-x64-Lab.zip` of the release for the exact reviewed commit and check it against the release's `SHA256SUMS.txt`. Follow [Lab deployment and recovery](docs/Lab.md) before making any change. The lab artifact requires an already configured test-signing environment.
 
 The included offline PowerShell installer and [DevePXEBoot integration contract](docs/DevePXEBoot.md) use the same registration plan. There is no resident application, network service, class filter or GUI. The INF by itself does not select either device. DevePXEBoot does not automatically consume this package yet.
 
@@ -32,7 +32,9 @@ Windows 11 x64 24H2 and 25H2 clients are the initial targets. Local builds requi
 ./build/Build.ps1 -Configuration Release -Version 0.1.0.1 -Lab
 ```
 
-Choose a fresh four-part version for each build. Outputs are under `artifacts/out/<configuration>/<version>`. Pushes and pull requests run the policy and registration tests, compile both x64 configurations with warnings treated as errors, check native symbols, run InfVerif /h and Inf2Cat and validate the submission CAB. A branch push additionally creates a disposable lab signature, installs the resulting archive into a synthetic SYSTEM hive, verifies rollback and tests rejection by the publisher import path. CI never loads the driver. To keep a build as a GitHub prerelease, launch the workflow on master and select `publish_lab`.
+Choose a fresh four-part version for each build. Outputs are under `artifacts/out/<configuration>/<version>`. Pushes and pull requests run the policy and registration tests, compile both x64 configurations with warnings treated as errors, check native symbols, run InfVerif /h and Inf2Cat and validate the submission CAB. Every Release build additionally creates a disposable lab signature, installs the resulting archive into a synthetic SYSTEM hive, verifies rollback and tests rejection by the publisher import path. CI never loads the driver.
+
+The [GitHubActionsBuilds](.github/workflows/githubactionsbuilds.yml) workflow numbers every build from one counter (`build-number-N` tags, version `0.2.N.attempt`). Every push to a branch publishes a test-signed prerelease: beta from master, alpha from other branches. A Stable release with a Microsoft-signed driver is built only by hand: commit the signed set under [signed-drivers/](signed-drivers/README.md) on master, then run the workflow on master with *signed_release* ticked.
 
 | File | Purpose |
 | --- | --- |
@@ -40,5 +42,6 @@ Choose a fresh four-part version for each build. Outputs are under `artifacts/ou
 | `*-attestation-unsigned.cab` and adjacent JSON | Original unsigned submission and file hashes for an authorized publisher |
 | `*-unsigned.zip` | Unsigned debugging and inspection inputs |
 | `SHA256SUMS.txt` | Checksums of the artifacts in that configuration |
+| `*-Microsoft.zip` and adjacent JSON | Stable releases only: the Microsoft-signed driver with the installation scripts, and its verification record |
 
 See [Signing](docs/Signing.md) for the separate Microsoft return verifier. This project uses MIT-licensed build components from QueueCache. See [LICENSE](LICENSE).

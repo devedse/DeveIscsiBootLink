@@ -6,7 +6,7 @@ Use an isolated, recoverable copy. Keep the known-good NIC-active service and ex
 
 - Use a disposable, isolated x64 Windows 11 client with a verified fallback boot and an independent restorable snapshot. Keep the BitLocker recovery path. Make sure a debugger and host-side traces are working before changing the boot image.
 - Use an already configured lab environment that accepts this test signature. A test signature alone does not make the SYS production-trusted. No installer step changes the system trust store or code integrity policy. If the machine cannot load the test package, stop before registering the boot filter.
-- Obtain the Release artifact from a trusted run of the reviewed commit. Check the lab ZIP SHA-256 against the recorded build output before running any scripts. The included manifest checks file consistency, not the authenticity of the outer archive. Keep the exact ZIP, profile and previous image for recovery.
+- Obtain the Lab ZIP from the GitHub prerelease (or the Release artifact) of a trusted run of the reviewed commit. Check the lab ZIP SHA-256 against the recorded build output before running any scripts. The included manifest checks file consistency, not the authenticity of the outer archive. Keep the exact ZIP, profile and previous image for recovery.
 - Connect the intended USB NIC to its normal port. A change in the device instance, iSCSI disk, parent iSCSI adapter, port, interface name or Windows installation requires a fresh capture. Do not reuse the example identifiers in the tests.
 
 ## Capture on the working laptop

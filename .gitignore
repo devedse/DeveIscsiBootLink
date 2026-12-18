@@ -12,3 +12,6 @@ artifacts/
 *.sys
 *.cat
 *.pdb
+
+# The Microsoft-signed sets are committed on purpose (signed-drivers/README.md).
+!signed-drivers/*/*.zip

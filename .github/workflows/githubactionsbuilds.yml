@@ -1,0 +1,247 @@
+name: GitHubActionsBuilds
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      signed_release:
+        description: 'Also publish a signed Stable release from the newest set in signed-drivers/ (master only)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: deveiscsibootlink-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  generate_version_number:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One build counter (the build-number-N tag) for every branch, pull request and master build. A push to a
+    # branch with an open pull request starts two runs at once; taking numbers one run at a time keeps both from
+    # claiming the same one.
+    concurrency:
+      group: deveiscsibootlink-build-number
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Generate build number
+        id: buildnumber
+        uses: onyxmueller/build-tag-number@eab99bb956086490d1aa6b747dc265b5776e8eae # v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compose the four-part driver version
+        id: version
+        env:
+          BUILD_NUMBER: ${{ steps.buildnumber.outputs.build_number }}
+        # 0.2: the earlier per-run versions went up to 0.1.9.1, so a fresh counter must not number below them.
+        run: |
+          test -n "$BUILD_NUMBER"
+          test "$BUILD_NUMBER" -le 65535
+          test "$GITHUB_RUN_ATTEMPT" -le 65535
+          echo "version=0.2.${BUILD_NUMBER}.${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: g++ -std=c++17 -Wall -Wextra -Werror tests/Policy.cpp -o /tmp/policy && /tmp/policy
+      - shell: pwsh
+        run: |
+          ./tests/Plan.ps1
+          ./tests/Profile.ps1
+  build:
+    needs: generate_version_number
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    env:
+      VERSION: ${{ needs.generate_version_number.outputs.version }}
+      CONFIGURATION: ${{ matrix.configuration }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check deployment contract
+        shell: pwsh
+        run: |
+          ./tests/Plan.ps1
+          ./tests/Registration.ps1
+          ./tests/Profile.ps1
+      # Every Release build also gets a disposable lab signature (a fresh nonexportable key, deleted after use).
+      - name: Build, verify and package with the WDK
+        shell: pwsh
+        run: ./build/Build.ps1 -Configuration $env:CONFIGURATION -Version $env:VERSION -Lab:($env:CONFIGURATION -eq 'Release')
+      - name: Exercise offline lab installation under Windows PowerShell 5.1
+        if: matrix.configuration == 'Release'
+        shell: powershell
+        run: ./tests/Package.ps1 -LabZip "artifacts/out/Release/$env:VERSION/DeveIscsiBootLink-$env:VERSION-x64-Lab.zip"
+      - name: Require Microsoft signing for returned packages
+        if: matrix.configuration == 'Release'
+        shell: pwsh
+        run: |
+          $prefix = "artifacts/out/Release/$env:VERSION/DeveIscsiBootLink-$env:VERSION-x64"
+          $hash = (Get-FileHash "$prefix-Lab.zip").Hash
+          try {
+            ./build/Import-Signed.ps1 -Manifest "$prefix-attestation-unsigned.json" -SignedZip "$prefix-Lab.zip" -ExpectedZipSha256 $hash
+            throw 'Test signature was accepted as Microsoft signing.'
+          } catch {
+            if ($_.Exception.Message -notlike 'Expected a trusted Microsoft hardware publisher signature*') { throw }
+            Write-Host 'The lab build passed binary comparison and failed the publisher check as expected.'
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: DeveIscsiBootLink-${{ env.VERSION }}-x64-${{ matrix.configuration }}
+          path: artifacts/out/${{ matrix.configuration }}/${{ env.VERSION }}/*
+          if-no-files-found: error
+      # The unsigned driver submission on its own, under the name build/Build-SignedRelease.ps1 looks for when a
+      # release asset is unavailable.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.configuration == 'Release'
+        with:
+          name: DeveIscsiBootLink-attestation-${{ env.VERSION }}-unsigned
+          path: |
+            artifacts/out/Release/${{ env.VERSION }}/DeveIscsiBootLink-${{ env.VERSION }}-x64-attestation-unsigned.cab
+            artifacts/out/Release/${{ env.VERSION }}/DeveIscsiBootLink-${{ env.VERSION }}-x64-attestation-unsigned.json
+          if-no-files-found: error
+  package:
+    needs: [generate_version_number, contracts, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.generate_version_number.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: DeveIscsiBootLink-${{ env.VERSION }}-x64-Release
+          path: release
+      - name: Validate the published paths and hashes on a case-sensitive filesystem
+        working-directory: release
+        run: |
+          sha256sum -c SHA256SUMS.txt
+          python3 ../tests/VerifyPackage.py "$GITHUB_SHA"
+  release_github:
+    needs: [generate_version_number, package]
+    # Every pushed branch publishes; pull_request runs duplicate the branch push.
+    if: github.event_name == 'push' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.generate_version_number.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: DeveIscsiBootLink-${{ env.VERSION }}-x64-Release
+          path: release
+      - name: Verify hashes
+        working-directory: release
+        run: sha256sum -c SHA256SUMS.txt
+      - name: Release identity
+        id: identity
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # Test-signed builds are pre-releases: master is beta, other branches alpha. Stable releases come only
+          # from the signed jobs below, started by hand (signed-drivers/README.md).
+          if [ "$BRANCH" = master ]; then
+            echo "tag=$VERSION-beta" >> "$GITHUB_OUTPUT"
+            echo "name=DeveIscsiBootLink $VERSION beta — test-signed" >> "$GITHUB_OUTPUT"
+          else
+            # Same build counter as master; the branch suffix keeps tags unique.
+            slug=$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._-' '-')
+            echo "tag=$VERSION-alpha-$slug" >> "$GITHUB_OUTPUT"
+            echo "name=DeveIscsiBootLink $VERSION alpha ($BRANCH) — test-signed" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ steps.identity.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.identity.outputs.name }}
+          prerelease: true
+          make_latest: false
+          generate_release_notes: true
+          body: 'Test build (beta from master, alpha from other branches) for isolated lab images. The Lab ZIP is test-signed, so it loads only on a machine that already has test signing enabled; see docs/Lab.md before installing. Experimental, boot-critical software: no Microsoft signing and no hardware qualification. The attached attestation-unsigned CAB and its JSON are the driver package to submit for Microsoft signing (signed-drivers/README.md). Successful CI is not kernel correctness certification.'
+          files: |
+            release/*-Lab.zip
+            release/*-Release-unsigned.zip
+            release/*-attestation-unsigned.cab
+            release/*-attestation-unsigned.json
+            release/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+  # A signed Stable release: the newest Microsoft-signed set in signed-drivers/, verified against the unsigned
+  # submission CI built for it. Only when a maintainer runs the workflow by hand on master with signed_release
+  # ticked; pushes never build one, not even one that adds a set. No secret is involved: the driver is already
+  # signed, and build/Import-Signed.ps1 refuses it if the driver sources changed since it was built.
+  signed_release:
+    needs: [generate_version_number, package]
+    if: github.event_name == 'workflow_dispatch' && inputs.signed_release
+    runs-on: windows-2025-vs2026
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ needs.generate_version_number.outputs.version }}
+    outputs:
+      driverVersion: ${{ steps.assemble.outputs.driverVersion }}
+    steps:
+      - name: Signed releases come from master only
+        if: github.ref != 'refs/heads/master'
+        shell: pwsh
+        run: throw "A signed Stable release is built only from master; this run is for $env:GITHUB_REF. Run the workflow on master."
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # Import-Signed.ps1 compares the driver sources with the commit the signed driver was built from.
+          fetch-depth: 0
+      - name: Verify and package the newest signed driver set
+        id: assemble
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./build/Build-SignedRelease.ps1 -ReleaseVersion $env:VERSION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: DeveIscsiBootLink-production-${{ env.VERSION }}
+          path: ${{ steps.assemble.outputs.directory }}/*
+          if-no-files-found: error
+  release_signed:
+    needs: [generate_version_number, signed_release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.generate_version_number.outputs.version }}
+      DRIVER_VERSION: ${{ needs.signed_release.outputs.driverVersion }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: DeveIscsiBootLink-production-${{ env.VERSION }}
+          path: release
+      - name: Verify hashes
+        working-directory: release
+        run: sha256sum -c SHA256SUMS.txt
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: DeveIscsiBootLink ${{ env.VERSION }} (driver ${{ env.DRIVER_VERSION }})
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: true
+          body: 'Stable release. The driver (version ${{ env.DRIVER_VERSION }}) is signed by Microsoft (attestation), so no test mode is needed. Experimental, boot-critical software for an iSCSI boot disk on a USB Ethernet adapter: read docs/Lab.md and docs/Driver.md before installing, and keep an independent recovery path. The installation scripts and documentation are those of this build. The Microsoft JSON is the build record: source commit, submission and returned archive hashes, publisher and package hash.'
+          files: |
+            release/*-Microsoft.zip
+            release/*-Microsoft.json
+            release/SHA256SUMS.txt
+          fail_on_unmatched_files: true
