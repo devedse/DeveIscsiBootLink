@@ -18,6 +18,7 @@ IO_COMPLETION_ROUTINE PagingComplete;
 static const GUID NetInterface = {0xcac88484,0x7515,0x4c03,{0x82,0xe6,0x71,0xa8,0x7a,0xba,0xc3,0x61}};
 static const GUID UsbBus = {0x9d7debbc,0xc85d,0x11d1,{0x9e,0xb4,0x00,0x60,0x08,0xc3,0xa1,0x9a}};
 static const GUID DiskClass = {0x4d36e967,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
+static const GUID AdapterClass = {0x4d36e97b,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
 constexpr ULONG Tag = 'LBID';
 
 struct Config
@@ -26,6 +27,8 @@ struct Config
     WCHAR disk[201];
     WCHAR nic[201];
     WCHAR path[1024];
+    WCHAR adapter[201];
+    bool hasAdapter;
 };
 
 struct Link
@@ -36,9 +39,16 @@ struct Link
     PDEVICE_OBJECT published;
     bool lost;
     bool releaseFailed;
+    bool adapterRole;
     BootHold hold;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Link, GetLink)
+
+// Lab experiment: the configured iSCSI adapter's filter device. The disk publishes its
+// verified NIC here so the adapter also reports the NIC as a power relation, which keeps
+// the NIC up through the adapter's power-down (where the initiator sends its logout).
+static KSPIN_LOCK AdapterGuard;
+static WDFDEVICE Adapter;
 
 static void Trace(PCSTR action, NTSTATUS status)
 {
@@ -77,6 +87,7 @@ static bool ReadConfig(WDFDEVICE device, Config& config)
         ReadText(key, L"DiskInstanceId", config.disk) &&
         ReadText(key, L"NicInstanceId", config.nic) &&
         ReadText(key, L"NicInterface", config.path);
+    config.hasAdapter = ok && ReadText(key, L"AdapterInstanceId", config.adapter);
     WdfRegistryClose(key);
     config.mode = static_cast<Mode>(mode);
     return ok;
@@ -258,6 +269,7 @@ static void Unlink(WDFDEVICE device, WDFIOTARGET removed)
 
     if (pdo)
     {
+        SetAdapterRelation(nullptr, "adapter dependency withdrawn");
         WdfDeviceRemoveDependentUsageDeviceObject(device, pdo);
         IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(device), PowerRelations);
         const bool released = hold.Stop(removed != nullptr, [pdo](bool add) { return SetPaging(pdo, add); });
@@ -299,6 +311,75 @@ static void CloseTarget(WDFDEVICE device)
     link->target = nullptr;
     KeReleaseSpinLock(&link->guard, irql);
     if (target) WdfObjectDelete(target);
+}
+
+// Publish (nic) or withdraw (nullptr) the NIC as a power relation of the registered adapter.
+static void SetAdapterRelation(PDEVICE_OBJECT nic, PCSTR action)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&AdapterGuard, &irql);
+    auto adapter = Adapter;
+    if (adapter) WdfObjectReference(adapter);
+    KeReleaseSpinLock(&AdapterGuard, irql);
+    if (!adapter)
+    {
+        if (nic) Trace("adapter not registered, adapter relation skipped", STATUS_NOT_FOUND);
+        return;
+    }
+    auto link = GetLink(adapter);
+    if (nic) ObReferenceObject(nic);
+    KeAcquireSpinLock(&link->guard, &irql);
+    auto previous = link->published;
+    link->published = nic;
+    KeReleaseSpinLock(&link->guard, irql);
+    if (previous) ObDereferenceObject(previous);
+    if (previous != nic)
+        IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(adapter), PowerRelations);
+    Trace(action, STATUS_SUCCESS);
+    WdfObjectDereference(adapter);
+}
+
+static bool ParentIs(PDEVICE_OBJECT pdo, PCWSTR id)
+{
+    WCHAR parent[201];
+    DEVPROPTYPE type = 0;
+    ULONG bytes = 0;
+    return NT_SUCCESS(IoGetDevicePropertyData(pdo, &DEVPKEY_Device_Parent,
+        LOCALE_NEUTRAL, 0, sizeof(parent), parent, &bytes, &type)) &&
+        type == DEVPROP_TYPE_STRING && bytes <= sizeof(parent) &&
+        ValidString(parent, bytes) && SameText(parent, id);
+}
+
+// The configured adapter only registers itself; the NIC may not exist yet when it starts.
+static bool RegisterAdapter(WDFDEVICE device, const Config& config)
+{
+    auto pdo = WdfDeviceWdmGetPhysicalDevice(device);
+    if (!config.hasAdapter || !GuidMatches(pdo, DEVPKEY_Device_ClassGuid, AdapterClass) ||
+        !InstanceMatches(pdo, config.adapter)) return false;
+    GetLink(device)->adapterRole = true;
+    KIRQL irql;
+    KeAcquireSpinLock(&AdapterGuard, &irql);
+    const bool first = Adapter == nullptr;
+    if (first) Adapter = device;
+    KeReleaseSpinLock(&AdapterGuard, irql);
+    Trace(first ? "adapter registered" : "second adapter instance ignored",
+        first ? STATUS_SUCCESS : STATUS_DUPLICATE_OBJECTID);
+    return true;
+}
+
+static void UnregisterAdapter(WDFDEVICE device)
+{
+    auto link = GetLink(device);
+    KIRQL irql;
+    KeAcquireSpinLock(&AdapterGuard, &irql);
+    if (Adapter == device) Adapter = nullptr;
+    KeReleaseSpinLock(&AdapterGuard, irql);
+    KeAcquireSpinLock(&link->guard, &irql);
+    auto pdo = link->published;
+    link->published = nullptr;
+    KeReleaseSpinLock(&link->guard, irql);
+    if (pdo) ObDereferenceObject(pdo);
+    Trace("adapter unregistered", STATUS_SUCCESS);
 }
 
 static bool Establish(WDFDEVICE device, const Config& config)
@@ -379,6 +460,11 @@ static bool Establish(WDFDEVICE device, const Config& config)
 
     IoInvalidateDeviceRelations(disk, PowerRelations);
     Trace("USB dependency registered", STATUS_SUCCESS);
+    if (config.hasAdapter)
+    {
+        if (ParentIs(disk, config.adapter)) SetAdapterRelation(pdo, "adapter dependency registered");
+        else Trace("disk parent is not the configured adapter", STATUS_NO_SUCH_DEVICE);
+    }
     return true;
 }
 
@@ -395,6 +481,7 @@ NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST, WDFCMRESLIST)
     if (config)
     {
         if (!ReadConfig(device, *config)) Trace("disabled or invalid configuration", STATUS_NOT_FOUND);
+        else if (RegisterAdapter(device, *config)) {}
         else if (!Establish(device, *config)) CloseTarget(device);
         ExFreePoolWithTag(config, Tag);
     }
@@ -406,16 +493,22 @@ NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST, WDFCMRESLIST)
 _Use_decl_annotations_
 NTSTATUS Release(WDFDEVICE device, WDFCMRESLIST)
 {
+    if (GetLink(device)->adapterRole)
+    {
+        UnregisterAdapter(device);
+        return STATUS_SUCCESS;
+    }
     Unlink(device, nullptr);
     CloseTarget(device);
     return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
-void Usage(WDFDEVICE, WDF_SPECIAL_FILE_TYPE type, BOOLEAN inPath)
+void Usage(WDFDEVICE device, WDF_SPECIAL_FILE_TYPE type, BOOLEAN inPath)
 {
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-        "DeveIscsiBootLink: accepted disk usage type=%u inPath=%u\n",
+        "DeveIscsiBootLink: accepted %s usage type=%u inPath=%u\n",
+        GetLink(device)->adapterRole ? "adapter" : "disk",
         static_cast<unsigned>(type), static_cast<unsigned>(inPath));
 }
 
@@ -496,6 +589,7 @@ NTSTATUS AddDevice(WDFDRIVER, PWDFDEVICE_INIT init)
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
+    KeInitializeSpinLock(&AdapterGuard);
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, AddDevice);
     config.DriverPoolTag = Tag;
