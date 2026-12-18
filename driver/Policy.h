@@ -1,39 +1,87 @@
 #pragma once
 
-// Values are part of the deployment contract. Unknown values must never enable a link.
-enum class Mode : unsigned int { Disabled = 0, Observe = 1, Linked = 2, BootPaging = 3 };
+// Mode 3 was a lab-only synthetic paging request. Never reinterpret it as Linked.
+enum class Mode : unsigned int { Disabled = 0, Observe = 1, Linked = 2 };
 
 constexpr bool IsConfigured(Mode mode)
 {
-    return mode == Mode::Observe || mode == Mode::Linked || mode == Mode::BootPaging;
+    return mode == Mode::Observe || mode == Mode::Linked;
 }
 
 constexpr bool CanLink(Mode mode, bool selectedDisk, bool iscsi, bool selectedNic, bool usb)
 {
-    return (mode == Mode::Linked || mode == Mode::BootPaging) &&
-        selectedDisk && iscsi && selectedNic && usb;
+    return mode == Mode::Linked && selectedDisk && iscsi && selectedNic && usb;
 }
 
-// One hold belongs to one started disk. KMDF owns *other* special-file requests.
-struct BootHold
+// A single configured boot path. All access, including queries and the KMDF
+// dependency list operations, is serialized by the caller. A successful disk
+// start transfers one NIC reference until Stop(disk). An adapter can never
+// publish its own copy after the disk has dropped that reference.
+template<class Device, class Nic>
+class BootPath
 {
-    bool acquired;
+    Device disk;
+    Device adapter;
+    Nic nic;
+    bool adapterLinked;
 
-    template<class Send> bool Start(Mode mode, Send send)
+    template<class Operations>
+    void LinkAdapter(Operations& ops)
     {
-        if (mode == Mode::BootPaging && !acquired)
+        if (disk && adapter && ops.Matches(disk, adapter) && ops.AddUsage(adapter, nic))
         {
-            acquired = send(true);
-            return acquired;
+            adapterLinked = true;
+            ops.Changed(adapter);
         }
-        return mode == Mode::Linked || (mode == Mode::BootPaging && acquired);
     }
 
-    template<class Send> bool Stop(bool surprise, Send send)
+public:
+    template<class Operations>
+    bool StartAdapter(Device device, Operations& ops)
     {
-        if (!acquired) return true;
-        acquired = false;
-        // A removed stack must not be sent another IRP.
-        return surprise || send(false);
+        if (adapter || disk == device) return false;
+        adapter = device;
+        LinkAdapter(ops);
+        return true;
+    }
+
+    template<class Operations>
+    bool StartDisk(Device device, Nic target, Operations& ops)
+    {
+        if (disk || adapter == device || !target || !ops.AddUsage(device, target)) return false;
+        disk = device;
+        nic = target;
+        ops.Changed(device);
+        LinkAdapter(ops);
+        return true;
+    }
+
+    Nic Relation(Device device) const
+    {
+        return device == disk || (adapterLinked && device == adapter) ? nic : nullptr;
+    }
+
+    template<class Operations>
+    Nic Stop(Device device, Operations& ops)
+    {
+        if (device != disk && device != adapter) return nullptr;
+        if (adapterLinked)
+        {
+            adapterLinked = false;
+            ops.RemoveUsage(adapter, nic);
+            ops.Changed(adapter);
+        }
+        if (adapter == device)
+        {
+            adapter = nullptr;
+            return nullptr;
+        }
+
+        Nic released = nic;
+        nic = nullptr;
+        disk = nullptr;
+        ops.RemoveUsage(device, released);
+        ops.Changed(device);
+        return released;
     }
 };

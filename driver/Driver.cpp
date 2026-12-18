@@ -13,7 +13,6 @@ EVT_WDF_DEVICE_USAGE_NOTIFICATION Usage;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS Relations;
 EVT_WDF_IO_TARGET_QUERY_REMOVE QueryRemove;
 EVT_WDF_IO_TARGET_REMOVE_COMPLETE NicRemoved;
-IO_COMPLETION_ROUTINE PagingComplete;
 
 static const GUID NetInterface = {0xcac88484,0x7515,0x4c03,{0x82,0xe6,0x71,0xa8,0x7a,0xba,0xc3,0x61}};
 static const GUID UsbBus = {0x9d7debbc,0xc85d,0x11d1,{0x9e,0xb4,0x00,0x60,0x08,0xc3,0xa1,0x9a}};
@@ -28,28 +27,39 @@ struct Config
     WCHAR nic[201];
     WCHAR path[1024];
     WCHAR adapter[201];
-    bool hasAdapter;
 };
 
 struct Link
 {
-    // Serializes reference transfer only. Never call another stack while locked.
-    KSPIN_LOCK guard;
     WDFIOTARGET target;
-    PDEVICE_OBJECT published;
     bool lost;
-    bool releaseFailed;
     bool adapterRole;
-    BootHold hold;
+    bool earlyUsage;
+    WCHAR adapterId[201];
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(Link, GetLink)
 
-// Lab experiment: the configured iSCSI adapter's filter device. The disk publishes its
-// verified NIC here so the adapter also reports the NIC as a power relation, which keeps
-// the NIC up through the adapter's power-down (where the initiator sends its logout).
-static KSPIN_LOCK AdapterGuard;
-static WDFDEVICE Adapter;
-static void SetAdapterRelation(PDEVICE_OBJECT nic, PCSTR action);
+// One lock across both stacks. Prepare, Release, target callbacks and the two
+// PnP minors intercepted below run at PASSIVE_LEVEL. No stack sends, target
+// opens/closes, PnP invalidation or waits for I/O under this lock.
+static EX_PUSH_LOCK PathLock;
+static BootPath<WDFDEVICE, PDEVICE_OBJECT> Path = {};
+
+struct LockedPath
+{
+    LockedPath()
+    {
+        KeEnterCriticalRegion();
+        ExAcquirePushLockExclusive(&PathLock);
+    }
+    ~LockedPath()
+    {
+        ExReleasePushLockExclusive(&PathLock);
+        KeLeaveCriticalRegion();
+    }
+    LockedPath(const LockedPath&) = delete;
+    LockedPath& operator=(const LockedPath&) = delete;
+};
 
 static void Trace(PCSTR action, NTSTATUS status)
 {
@@ -82,13 +92,15 @@ static bool ReadConfig(WDFDEVICE device, Config& config)
     if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(WdfDeviceGetDriver(device),
         KEY_QUERY_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key))) return false;
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"Mode");
-    ULONG mode = 0;
-    const bool ok = NT_SUCCESS(WdfRegistryQueryULong(key, &name, &mode)) &&
+    UNICODE_STRING schemaName = RTL_CONSTANT_STRING(L"BootLinkSchema");
+    ULONG mode = 0, schema = 0;
+    const bool ok = NT_SUCCESS(WdfRegistryQueryULong(key, &schemaName, &schema)) && schema == 2 &&
+        NT_SUCCESS(WdfRegistryQueryULong(key, &name, &mode)) &&
         IsConfigured(static_cast<Mode>(mode)) &&
         ReadText(key, L"DiskInstanceId", config.disk) &&
         ReadText(key, L"NicInstanceId", config.nic) &&
-        ReadText(key, L"NicInterface", config.path);
-    config.hasAdapter = ok && ReadText(key, L"AdapterInstanceId", config.adapter);
+        ReadText(key, L"NicInterface", config.path) &&
+        ReadText(key, L"AdapterInstanceId", config.adapter);
     WdfRegistryClose(key);
     config.mode = static_cast<Mode>(mode);
     return ok;
@@ -102,12 +114,12 @@ static bool SameText(PCWSTR left, PCWSTR right)
     return RtlEqualUnicodeString(&a, &b, TRUE) != FALSE;
 }
 
-static bool InstanceMatches(PDEVICE_OBJECT pdo, PCWSTR id)
+static bool PropertyMatches(PDEVICE_OBJECT pdo, const DEVPROPKEY& property, PCWSTR id)
 {
     WCHAR actual[201];
     DEVPROPTYPE type = 0;
     ULONG bytes = 0;
-    return NT_SUCCESS(IoGetDevicePropertyData(pdo, &DEVPKEY_Device_InstanceId,
+    return NT_SUCCESS(IoGetDevicePropertyData(pdo, &property,
         LOCALE_NEUTRAL, 0, sizeof(actual), actual, &bytes, &type)) &&
         type == DEVPROP_TYPE_STRING && bytes <= sizeof(actual) &&
         ValidString(actual, bytes) && SameText(actual, id);
@@ -198,11 +210,11 @@ static NTSTATUS OpenNic(WDFDEVICE device, const Config& config, WDFIOTARGET* res
         params.EvtIoTargetQueryRemove = QueryRemove;
         params.EvtIoTargetRemoveComplete = NicRemoved;
         auto link = GetLink(device);
-        KIRQL irql;
-        KeAcquireSpinLock(&link->guard, &irql);
-        link->target = target;
-        link->lost = false;
-        KeReleaseSpinLock(&link->guard, irql);
+        {
+            LockedPath guard;
+            link->target = target;
+            link->lost = false;
+        }
         *result = target;
         status = WdfIoTargetOpen(target, &params);
         break;
@@ -211,75 +223,68 @@ static NTSTATUS OpenNic(WDFDEVICE device, const Config& config, WDFIOTARGET* res
     return status;
 }
 
-_Use_decl_annotations_
-NTSTATUS PagingComplete(PDEVICE_OBJECT, PIRP, PVOID context)
+// Only list bookkeeping occurs under PathLock. Hold PDO references, never
+// borrowed WDF handles, for notifications queued after dropping the lock.
+struct Changes
 {
-    KeSetEvent(static_cast<PKEVENT>(context), IO_NO_INCREMENT, FALSE);
-    return STATUS_MORE_PROCESSING_REQUIRED;
-}
+    PDEVICE_OBJECT changed[2];
+    ULONG count;
 
-// PASSIVE_LEVEL. Send only to the independently validated network stack.
-// We own the IRP until the completion routine signals, even after STATUS_PENDING.
-static bool SetPaging(PDEVICE_OBJECT pdo, bool inPath)
-{
-    auto top = IoGetAttachedDeviceReference(pdo);
-    auto irp = IoAllocateIrp(top->StackSize, FALSE);
-    if (!irp)
+    bool Matches(WDFDEVICE disk, WDFDEVICE adapter)
     {
-        ObDereferenceObject(top);
-        Trace("paging allocation", STATUS_INSUFFICIENT_RESOURCES);
-        return false;
+        return SameText(GetLink(disk)->adapterId, GetLink(adapter)->adapterId);
     }
-    KEVENT completed;
-    KeInitializeEvent(&completed, NotificationEvent, FALSE);
-    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
-    irp->IoStatus.Information = 0;
-    irp->RequestorMode = KernelMode;
-    auto sp = IoGetNextIrpStackLocation(irp);
-    RtlZeroMemory(sp, sizeof(*sp));
-    sp->MajorFunction = IRP_MJ_PNP;
-    sp->MinorFunction = IRP_MN_DEVICE_USAGE_NOTIFICATION;
-    sp->Parameters.UsageNotification.Type = DeviceUsageTypePaging;
-    sp->Parameters.UsageNotification.InPath = inPath ? TRUE : FALSE;
-    IoSetCompletionRoutine(irp, PagingComplete, &completed, TRUE, TRUE, TRUE);
-    (void)IoCallDriver(top, irp);
-    KeWaitForSingleObject(&completed, Executive, KernelMode, FALSE, nullptr);
-    const auto status = irp->IoStatus.Status;
-    IoFreeIrp(irp);
-    ObDereferenceObject(top);
-    Trace(inPath ? "boot paging add" : "boot paging remove", status);
-    return NT_SUCCESS(status);
-}
+
+    bool AddUsage(WDFDEVICE device, PDEVICE_OBJECT nic)
+    {
+        // KMDF forwards the real add, failure rollback and removal on each
+        // stack. A late attachment could forward a removal without its add.
+        if (GetLink(device)->earlyUsage)
+        {
+            Trace("usage preceded dependency, skipping link", STATUS_INVALID_DEVICE_STATE);
+            return false;
+        }
+        const auto status = WdfDeviceAddDependentUsageDeviceObject(device, nic);
+        Trace(GetLink(device)->adapterRole ? "adapter usage dependency" : "disk usage dependency", status);
+        return NT_SUCCESS(status);
+    }
+
+    void RemoveUsage(WDFDEVICE device, PDEVICE_OBJECT nic)
+    {
+        WdfDeviceRemoveDependentUsageDeviceObject(device, nic);
+    }
+
+    void Changed(WDFDEVICE device)
+    {
+        NT_ASSERT(count < RTL_NUMBER_OF(changed));
+        auto pdo = WdfDeviceWdmGetPhysicalDevice(device);
+        ObReferenceObject(pdo);
+        changed[count++] = pdo;
+    }
+
+    void Notify()
+    {
+        for (ULONG i = 0; i < count; ++i)
+        {
+            IoInvalidateDeviceRelations(changed[i], PowerRelations);
+            ObDereferenceObject(changed[i]);
+        }
+    }
+};
 
 static void Unlink(WDFDEVICE device, WDFIOTARGET removed)
 {
-    auto link = GetLink(device);
-    KIRQL irql;
-    KeAcquireSpinLock(&link->guard, &irql);
-    if (removed && link->target != removed)
+    Changes changes = {};
+    PDEVICE_OBJECT released;
     {
-        KeReleaseSpinLock(&link->guard, irql);
-        return;
+        LockedPath guard;
+        auto link = GetLink(device);
+        if (removed && link->target != removed) return;
+        if (removed) link->lost = true;
+        released = Path.Stop(device, changes);
     }
-    if (removed) link->lost = true;
-    auto pdo = link->published;
-    link->published = nullptr;
-    auto hold = link->hold;
-    link->hold = {};
-    KeReleaseSpinLock(&link->guard, irql);
-
-    if (pdo)
-    {
-        SetAdapterRelation(nullptr, "adapter dependency withdrawn");
-        WdfDeviceRemoveDependentUsageDeviceObject(device, pdo);
-        IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(device), PowerRelations);
-        const bool released = hold.Stop(removed != nullptr, [pdo](bool add) { return SetPaging(pdo, add); });
-        // Only ReleaseHardware issues the balancing IRP. PnP serializes it
-        // with PrepareHardware, so an unsuccessful removal blocks another add.
-        if (!released) link->releaseFailed = true;
-        ObDereferenceObject(pdo);
-        Trace(removed ? "NIC removed, link lost" : "detached", released ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
-    }
+    changes.Notify();
+    if (released) ObDereferenceObject(released);
 }
 
 _Use_decl_annotations_
@@ -287,11 +292,10 @@ NTSTATUS QueryRemove(WDFIOTARGET target)
 {
     // A boot disk cannot safely give up its live transport on request.
     auto link = GetLink(WdfIoTargetGetDevice(target));
-    KIRQL irql;
-    KeAcquireSpinLock(&link->guard, &irql);
-    const bool needed = link->target == target && !link->lost;
-    KeReleaseSpinLock(&link->guard, irql);
-    if (needed) return STATUS_UNSUCCESSFUL;
+    {
+        LockedPath guard;
+        if (link->target == target && !link->lost) return STATUS_UNSUCCESSFUL;
+    }
     WdfIoTargetCloseForQueryRemove(target);
     return STATUS_SUCCESS;
 }
@@ -306,92 +310,51 @@ void NicRemoved(WDFIOTARGET target)
 static void CloseTarget(WDFDEVICE device)
 {
     auto link = GetLink(device);
-    KIRQL irql;
-    KeAcquireSpinLock(&link->guard, &irql);
-    auto target = link->target;
-    link->target = nullptr;
-    KeReleaseSpinLock(&link->guard, irql);
+    WDFIOTARGET target;
+    {
+        LockedPath guard;
+        target = link->target;
+        link->target = nullptr;
+    }
     if (target) WdfObjectDelete(target);
 }
 
-// Publish (nic) or withdraw (nullptr) the NIC as a power relation of the registered adapter.
-static void SetAdapterRelation(PDEVICE_OBJECT nic, PCSTR action)
-{
-    KIRQL irql;
-    KeAcquireSpinLock(&AdapterGuard, &irql);
-    auto adapter = Adapter;
-    if (adapter) WdfObjectReference(adapter);
-    KeReleaseSpinLock(&AdapterGuard, irql);
-    if (!adapter)
-    {
-        if (nic) Trace("adapter not registered, adapter relation skipped", STATUS_NOT_FOUND);
-        return;
-    }
-    auto link = GetLink(adapter);
-    if (nic) ObReferenceObject(nic);
-    KeAcquireSpinLock(&link->guard, &irql);
-    auto previous = link->published;
-    link->published = nic;
-    KeReleaseSpinLock(&link->guard, irql);
-    if (previous) ObDereferenceObject(previous);
-    if (previous != nic)
-        IoInvalidateDeviceRelations(WdfDeviceWdmGetPhysicalDevice(adapter), PowerRelations);
-    Trace(action, STATUS_SUCCESS);
-    WdfObjectDereference(adapter);
-}
-
-static bool ParentIs(PDEVICE_OBJECT pdo, PCWSTR id)
-{
-    WCHAR parent[201];
-    DEVPROPTYPE type = 0;
-    ULONG bytes = 0;
-    return NT_SUCCESS(IoGetDevicePropertyData(pdo, &DEVPKEY_Device_Parent,
-        LOCALE_NEUTRAL, 0, sizeof(parent), parent, &bytes, &type)) &&
-        type == DEVPROP_TYPE_STRING && bytes <= sizeof(parent) &&
-        ValidString(parent, bytes) && SameText(parent, id);
-}
-
-// The configured adapter only registers itself; the NIC may not exist yet when it starts.
 static bool RegisterAdapter(WDFDEVICE device, const Config& config)
 {
     auto pdo = WdfDeviceWdmGetPhysicalDevice(device);
-    if (!config.hasAdapter || !GuidMatches(pdo, DEVPKEY_Device_ClassGuid, AdapterClass) ||
-        !InstanceMatches(pdo, config.adapter)) return false;
-    GetLink(device)->adapterRole = true;
-    KIRQL irql;
-    KeAcquireSpinLock(&AdapterGuard, &irql);
-    const bool first = Adapter == nullptr;
-    if (first) Adapter = device;
-    KeReleaseSpinLock(&AdapterGuard, irql);
-    Trace(first ? "adapter registered" : "second adapter instance ignored",
-        first ? STATUS_SUCCESS : STATUS_DUPLICATE_OBJECTID);
-    return true;
-}
+    if (!GuidMatches(pdo, DEVPKEY_Device_ClassGuid, AdapterClass) ||
+        !PropertyMatches(pdo, DEVPKEY_Device_InstanceId, config.adapter) ||
+        !PropertyMatches(pdo, DEVPKEY_Device_Service, L"iScsiPrt")) return false;
 
-static void UnregisterAdapter(WDFDEVICE device)
-{
-    auto link = GetLink(device);
-    KIRQL irql;
-    KeAcquireSpinLock(&AdapterGuard, &irql);
-    if (Adapter == device) Adapter = nullptr;
-    KeReleaseSpinLock(&AdapterGuard, irql);
-    KeAcquireSpinLock(&link->guard, &irql);
-    auto pdo = link->published;
-    link->published = nullptr;
-    KeReleaseSpinLock(&link->guard, irql);
-    if (pdo) ObDereferenceObject(pdo);
-    Trace("adapter unregistered", STATUS_SUCCESS);
+    Changes changes = {};
+    bool registered;
+    {
+        LockedPath guard;
+        auto link = GetLink(device);
+        link->adapterRole = true;
+        RtlCopyMemory(link->adapterId, config.adapter, sizeof(link->adapterId));
+        if (config.mode == Mode::Observe)
+        {
+            Trace("observe only, verified adapter", STATUS_SUCCESS);
+            return true;
+        }
+        registered = Path.StartAdapter(device, changes);
+    }
+    changes.Notify();
+    Trace(registered ? "adapter registered" : "second adapter instance ignored",
+        registered ? STATUS_SUCCESS : STATUS_DUPLICATE_OBJECTID);
+    return true;
 }
 
 static bool Establish(WDFDEVICE device, const Config& config)
 {
     auto disk = WdfDeviceWdmGetPhysicalDevice(device);
     const bool selectedDisk = GuidMatches(disk, DEVPKEY_Device_ClassGuid, DiskClass) &&
-        InstanceMatches(disk, config.disk);
+        PropertyMatches(disk, DEVPKEY_Device_InstanceId, config.disk);
     const bool iscsi = selectedDisk && IsIscsi(device);
-    if (!iscsi)
+    if (!iscsi || !PropertyMatches(disk, DEVPKEY_Device_Parent, config.adapter))
     {
-        Trace("disk identity or iSCSI bus mismatch", STATUS_NO_SUCH_DEVICE);
+        Trace("disk identity, iSCSI bus or parent mismatch", STATUS_NO_SUCH_DEVICE);
         return false;
     }
 
@@ -404,14 +367,15 @@ static bool Establish(WDFDEVICE device, const Config& config)
     }
 
     auto link = GetLink(device);
-    KIRQL irql;
-    KeAcquireSpinLock(&link->guard, &irql);
-    auto pdo = link->lost ? nullptr : WdfIoTargetWdmGetTargetPhysicalDevice(target);
-    if (pdo) ObReferenceObject(pdo);
-    KeReleaseSpinLock(&link->guard, irql);
+    PDEVICE_OBJECT pdo;
+    {
+        LockedPath guard;
+        pdo = link->lost ? nullptr : WdfIoTargetWdmGetTargetPhysicalDevice(target);
+        if (pdo) ObReferenceObject(pdo);
+    }
     if (!pdo) return false;
 
-    const bool selectedNic = pdo != disk && InstanceMatches(pdo, config.nic);
+    const bool selectedNic = pdo != disk && PropertyMatches(pdo, DEVPKEY_Device_InstanceId, config.nic);
     const bool usb = selectedNic && GuidMatches(pdo, DEVPKEY_Device_BusTypeGuid, UsbBus);
     if (usb && (!PagingPermitted(pdo, PLUGPLAY_REGKEY_DRIVER) ||
                 !PagingPermitted(pdo, PLUGPLAY_REGKEY_DEVICE)))
@@ -428,56 +392,23 @@ static bool Establish(WDFDEVICE device, const Config& config)
         return false;
     }
 
-    // KMDF forwards the disk's real usage IRPs, including removals and rollback
-    // on a lower-stack failure. The optional boot reference is separate.
-    status = WdfDeviceAddDependentUsageDeviceObject(device, pdo);
-    if (!NT_SUCCESS(status))
+    Changes changes = {};
+    bool linked;
     {
-        Trace("usage dependency", status);
-        ObDereferenceObject(pdo);
-        return false;
+        LockedPath guard;
+        RtlCopyMemory(link->adapterId, config.adapter, sizeof(link->adapterId));
+        linked = link->target == target && !link->lost && Path.StartDisk(device, pdo, changes);
     }
-    BootHold hold = {};
-    const auto send = [pdo](bool add) { return SetPaging(pdo, add); };
-    KeAcquireSpinLock(&link->guard, &irql);
-    const bool present = !link->lost;
-    KeReleaseSpinLock(&link->guard, irql);
-    const bool ready = present && hold.Start(config.mode, send);
-    KeAcquireSpinLock(&link->guard, &irql);
-    const bool lost = link->lost;
-    if (ready && !lost)
-    {
-        link->published = pdo;
-        link->hold = hold;
-    }
-    KeReleaseSpinLock(&link->guard, irql);
-    if (!ready || lost)
-    {
-        WdfDeviceRemoveDependentUsageDeviceObject(device, pdo);
-        hold.Stop(lost, send);
-        ObDereferenceObject(pdo);
-        return false;
-    }
-
-    IoInvalidateDeviceRelations(disk, PowerRelations);
-    Trace("USB dependency registered", STATUS_SUCCESS);
-    if (config.hasAdapter)
-    {
-        if (ParentIs(disk, config.adapter)) SetAdapterRelation(pdo, "adapter dependency registered");
-        else Trace("disk parent is not the configured adapter", STATUS_NO_SUCH_DEVICE);
-    }
-    return true;
+    changes.Notify();
+    if (!linked) ObDereferenceObject(pdo);
+    Trace("USB dependency registration", linked ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
+    return linked;
 }
 
 _Use_decl_annotations_
 NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST, WDFCMRESLIST)
 {
     // Once per hardware start, not on each D0 transition or iSCSI reconnect.
-    if (GetLink(device)->releaseFailed)
-    {
-        Trace("unbalanced previous boot usage, restart required", STATUS_UNSUCCESSFUL);
-        return STATUS_SUCCESS;
-    }
     auto config = static_cast<Config*>(ExAllocatePool2(POOL_FLAG_PAGED, sizeof(Config), Tag));
     if (config)
     {
@@ -494,19 +425,20 @@ NTSTATUS Prepare(WDFDEVICE device, WDFCMRESLIST, WDFCMRESLIST)
 _Use_decl_annotations_
 NTSTATUS Release(WDFDEVICE device, WDFCMRESLIST)
 {
-    if (GetLink(device)->adapterRole)
-    {
-        UnregisterAdapter(device);
-        return STATUS_SUCCESS;
-    }
     Unlink(device, nullptr);
     CloseTarget(device);
+    {
+        LockedPath guard;
+        GetLink(device)->earlyUsage = false;
+        GetLink(device)->adapterRole = false;
+    }
     return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
 void Usage(WDFDEVICE device, WDF_SPECIAL_FILE_TYPE type, BOOLEAN inPath)
 {
+    LockedPath guard;
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
         "DeveIscsiBootLink: accepted %s usage type=%u inPath=%u\n",
         GetLink(device)->adapterRole ? "adapter" : "disk",
@@ -515,7 +447,7 @@ void Usage(WDFDEVICE device, WDF_SPECIAL_FILE_TYPE type, BOOLEAN inPath)
 
 // Append rather than replace any relations supplied by a higher filter. PnP
 // consumes one reference per PDO and frees the returned paged buffer.
-static void AppendPowerRelation(PIRP irp, PDEVICE_OBJECT nic)
+static void AppendPowerRelation(PIRP irp, PDEVICE_OBJECT nic, bool adapter)
 {
     auto prior = reinterpret_cast<PDEVICE_RELATIONS>(irp->IoStatus.Information);
     const ULONG count = prior ? prior->Count : 0;
@@ -540,25 +472,35 @@ static void AppendPowerRelation(PIRP irp, PDEVICE_OBJECT nic)
     next->Objects[count] = nic;
     irp->IoStatus.Information = reinterpret_cast<ULONG_PTR>(next);
     irp->IoStatus.Status = STATUS_SUCCESS;
-    Trace("reported PowerRelations", STATUS_SUCCESS);
+    Trace(adapter ? "reported adapter PowerRelations" : "reported disk PowerRelations", STATUS_SUCCESS);
 }
 
 _Use_decl_annotations_
 NTSTATUS Relations(WDFDEVICE device, PIRP irp)
 {
     auto sp = IoGetCurrentIrpStackLocation(irp);
-    if (sp->Parameters.QueryDeviceRelations.Type == PowerRelations &&
+    if (sp->MinorFunction == IRP_MN_DEVICE_USAGE_NOTIFICATION)
+    {
+        if (sp->Parameters.UsageNotification.InPath)
+        {
+            LockedPath guard;
+            if (!Path.Relation(device)) GetLink(device)->earlyUsage = true;
+        }
+    }
+    else if (sp->Parameters.QueryDeviceRelations.Type == PowerRelations &&
         (irp->IoStatus.Status == STATUS_NOT_SUPPORTED || NT_SUCCESS(irp->IoStatus.Status)))
     {
-        auto link = GetLink(device);
-        KIRQL irql;
-        KeAcquireSpinLock(&link->guard, &irql);
-        auto pdo = link->published;
-        if (pdo) ObReferenceObject(pdo);
-        KeReleaseSpinLock(&link->guard, irql);
+        PDEVICE_OBJECT pdo;
+        bool adapter;
+        {
+            LockedPath guard;
+            adapter = GetLink(device)->adapterRole;
+            pdo = Path.Relation(device);
+            if (pdo) ObReferenceObject(pdo);
+        }
         if (pdo)
         {
-            AppendPowerRelation(irp, pdo);
+            AppendPowerRelation(irp, pdo, adapter);
             ObDereferenceObject(pdo);
         }
     }
@@ -576,21 +518,19 @@ NTSTATUS AddDevice(WDFDRIVER, PWDFDEVICE_INIT init)
     callbacks.EvtDeviceReleaseHardware = Release;
     callbacks.EvtDeviceUsageNotification = Usage;
     WdfDeviceInitSetPnpPowerEventCallbacks(init, &callbacks);
-    UCHAR minor = IRP_MN_QUERY_DEVICE_RELATIONS;
-    auto status = WdfDeviceInitAssignWdmIrpPreprocessCallback(init, Relations, IRP_MJ_PNP, &minor, 1);
+    UCHAR minors[] = {IRP_MN_QUERY_DEVICE_RELATIONS, IRP_MN_DEVICE_USAGE_NOTIFICATION};
+    auto status = WdfDeviceInitAssignWdmIrpPreprocessCallback(init, Relations, IRP_MJ_PNP, minors, RTL_NUMBER_OF(minors));
     if (!NT_SUCCESS(status)) return status;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, Link);
     WDFDEVICE device;
-    status = WdfDeviceCreate(&init, &attributes, &device);
-    if (NT_SUCCESS(status)) KeInitializeSpinLock(&GetLink(device)->guard);
-    return status;
+    return WdfDeviceCreate(&init, &attributes, &device);
 }
 
 _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry)
 {
-    KeInitializeSpinLock(&AdapterGuard);
+    ExInitializePushLock(&PathLock);
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, AddDevice);
     config.DriverPoolTag = Tag;
