@@ -116,10 +116,14 @@ static bool IsIscsi(WDFDEVICE device)
     STORAGE_PROPERTY_QUERY query = {};
     query.PropertyId = StorageDeviceProperty;
     query.QueryType = PropertyStandardQuery;
-    STORAGE_DEVICE_DESCRIPTOR descriptor = {};
+    // Some devices return only a descriptor header if the full data does not fit.
+    constexpr ULONG capacity = 4096;
+    auto descriptor = static_cast<PSTORAGE_DEVICE_DESCRIPTOR>(
+        ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, Tag));
+    if (!descriptor) return false;
     WDF_MEMORY_DESCRIPTOR input, output;
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&input, &query, sizeof(query));
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&output, &descriptor, sizeof(descriptor));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&output, descriptor, capacity);
     WDF_REQUEST_SEND_OPTIONS options;
     WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(5));
@@ -127,8 +131,10 @@ static bool IsIscsi(WDFDEVICE device)
     const auto status = WdfIoTargetSendIoctlSynchronously(WdfDeviceGetIoTarget(device),
         nullptr, IOCTL_STORAGE_QUERY_PROPERTY, &input, &output, &options, &bytes);
     if (!NT_SUCCESS(status)) Trace("disk property query", status);
-    return NT_SUCCESS(status) && bytes >= RTL_SIZEOF_THROUGH_FIELD(STORAGE_DEVICE_DESCRIPTOR, BusType) &&
-        descriptor.BusType == BusTypeiScsi;
+    const bool match = NT_SUCCESS(status) && bytes >= RTL_SIZEOF_THROUGH_FIELD(STORAGE_DEVICE_DESCRIPTOR, BusType) &&
+        descriptor->BusType == BusTypeiScsi;
+    ExFreePoolWithTag(descriptor, Tag);
+    return match;
 }
 
 // Never open a registry-supplied path. Require a live NET interface and use the
