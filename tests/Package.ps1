@@ -18,7 +18,7 @@ try {
     }
     if (!$drive) { throw 'No scratch drive available.' }
     $profile = @{
-        schema=1;architecture='amd64';diskInstanceId='SCSI\Disk&Ven_Example&Prod_Lab\1&2&3'
+        schema=2;adapterInstanceId='ROOT\ISCSIPRT\0000';architecture='amd64';diskInstanceId='SCSI\Disk&Ven_Example&Prod_Lab\1&2&3'
         nicInstanceId='USB\VID_1234&PID_0001\Example';nicInterface='\??\Example'
     }
     $profile | ConvertTo-Json | Set-Content "$temp/profile.json" -Encoding UTF8
@@ -31,13 +31,14 @@ try {
     if ($before.ServicePresent) { throw 'Unexpected service.' }
     $first = & $tool @options -Action Install -AllowLab
     if ($first.Mode -ne 1 -or !$first.ServicePresent) { throw 'Default mode did not install.' }
-    $null = & $tool @options -Action Install -Mode BootPaging -AllowLab
+    $null = & $tool @options -Action Install -Mode Linked -AllowLab
     $again = & $tool @options
-    if ($again.Mode -ne 3 -or ($again.UpperFilters -join ',') -cne 'partmgr,another,DeveIscsiBootLink') {
+    if ($again.Mode -ne 2 -or $again.BootLinkSchema -ne 2 -or
+        ($again.AdapterUpperFilters -join ',') -cne 'existing,DeveIscsiBootLink' -or ($again.UpperFilters -join ',') -cne 'partmgr,another,DeveIscsiBootLink') {
         throw 'Failed to persist mode or preserve other filters.'
     }
     $after = & $tool @options -Action Remove
-    if ($after.ServicePresent -or ($after.UpperFilters -join ',') -cne 'partmgr,another') { throw 'Failed rollback.' }
+    if ($after.ServicePresent -or ($after.AdapterUpperFilters -join ',') -cne 'existing' -or ($after.UpperFilters -join ',') -cne 'partmgr,another') { throw 'Failed rollback.' }
     Add-Content "$temp/kit/driver/DeveIscsiBootLink.sys" 'modified'
     $refused = $false
     try { & $tool @options -Action Install -AllowLab } catch { $refused=$_.Exception.Message -like '*hash or version*' }

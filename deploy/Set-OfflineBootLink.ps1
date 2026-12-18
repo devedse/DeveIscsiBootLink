@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z]:\\Windows$')][string]$WindowsDirectory,
     [Parameter(Mandatory)][string]$Profile,
     [ValidateSet('Inspect','Install','Remove')][string]$Action='Inspect',
-    [ValidateSet('Observe','Linked','BootPaging')][string]$Mode='Observe',
+    [ValidateSet('Observe','Linked')][string]$Mode='Observe',
     [switch]$AllowLab,
     [switch]$DisposableSnapshot
 )
@@ -56,7 +56,7 @@ if ($Action -eq 'Install') {
         }
     }
 }
-if (!$PSCmdlet.ShouldProcess($WindowsDirectory, "$Action disk-specific BootLink registration")) { return }
+if (!$PSCmdlet.ShouldProcess($WindowsDirectory, "$Action BootLink disk and adapter registration")) { return }
 $mount = 'BootLink_' + [guid]::NewGuid().ToString('N')
 $reg = "$env:SystemRoot\System32\reg.exe"
 & $reg load "HKLM\$mount" $hive | Out-Null
