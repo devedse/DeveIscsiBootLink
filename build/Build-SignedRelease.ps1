@@ -6,11 +6,13 @@
 # and collects the result for the release job.
 # It holds no key and signs, submits and publishes nothing. CI runs it on master (.github/workflows), and it runs the
 # same way by hand on Windows with PowerShell 7, 7-Zip, the GitHub CLI and a clean full-history checkout.
-# Writes artifacts/signed-release/<ReleaseVersion>/; with GITHUB_OUTPUT set, also its outputs for the release job.
+# The Stable release gets the driver's own version (driver 1.0.1.0, built as 1.0.1-beta, is released as 1.0.1), and each
+# driver version is released once.
+# Writes artifacts/signed-release/<BuildVersion>/; with GITHUB_OUTPUT set, also its outputs for the release job.
 [CmdletBinding()]
 param(
-    # The version of this build (the Stable release is tagged with it; the driver keeps its own version).
-    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$ReleaseVersion,
+    # The version of this build. Only names the replacement CAB when the signed driver is outdated.
+    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$BuildVersion,
     # Where the submission is looked up (owner/name). The GitHub CLI reads its token from GH_TOKEN.
     [string]$Repository = $env:GITHUB_REPOSITORY
 )
@@ -51,6 +53,14 @@ function Get-SignedDriverSet([string]$Directory)
     return [pscustomobject]@{ Version = $set.Name; Zip = $zips[0].FullName }
 }
 
+# The short form of a driver version, used for tags and release names: 1.0.1 for 1.0.1.0. A re-run build keeps all four parts.
+function Get-ReleaseTag([string]$Version)
+{
+    $parsed = [version]$Version
+    if ($parsed.Revision -eq 0) { return $parsed.ToString(3) }
+    return $parsed.ToString()
+}
+
 # The submission CI built for this driver: the CAB and its manifest, from a release of that build (release assets
 # do not expire), or else from the Actions artifact of the run (kept for 90 days). Returns the manifest path; the CAB
 # sits beside it, where Import-Signed.ps1 expects it.
@@ -60,9 +70,7 @@ function Get-Submission([string]$Version, [string]$Repository, [string]$Destinat
     $manifest = Join-Path $Destination "$label.json"
     $cab = Join-Path $Destination "$label.cab"
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-    # Release tags use the short form of a 1.0.N.0 version (1.0.N-beta); a re-run keeps all four parts.
-    $parsed = [version]$Version
-    $forms = @($Version) + @(if ($parsed.Revision -eq 0) { $parsed.ToString(3) })
+    $forms = @($Version, (Get-ReleaseTag $Version)) | Select-Object -Unique
     $tags = @(& gh release list -R $Repository --limit 1000 --json tagName --jq '.[].tagName' | Where-Object {
             $tag = $_
             @($forms | Where-Object { $tag -ceq $_ -or $tag.StartsWith("$_-", [StringComparison]::Ordinal) }).Count })
@@ -124,6 +132,20 @@ catch
     throw
 }
 Write-Host "Signed driver set: signed-drivers/$($set.Version)/$(Split-Path $set.Zip -Leaf)"
+$releaseTag = Get-ReleaseTag $set.Version
+# The release job would overwrite the files of an existing release, so stop here instead.
+$published = @(& gh release list -R $Repository --limit 1000 --json tagName --jq '.[].tagName')
+if ($LASTEXITCODE)
+{
+    throw "Cannot list the releases of $Repository (gh exit $LASTEXITCODE)."
+}
+if ($published -ccontains $releaseTag)
+{
+    $message = "Stable release blocked. Signed driver $($set.Version) is already released as $releaseTag."
+    Write-Report 'Signed driver is already released' @($message, '',
+        'A new Stable release needs a newly signed driver version in signed-drivers/ (signed-drivers/README.md).') -Failed
+    throw $message
+}
 $work = Join-Path $root "artifacts/signed-release/work-$([guid]::NewGuid().ToString('N'))"
 try
 {
@@ -150,18 +172,18 @@ try
         ) -Failed
         throw
     }
-    $comparison = "Signed driver **$($set.Version)** ($($record.commit)) compared with **$ReleaseVersion** ($head)."
+    $comparison = "Signed driver **$($set.Version)** ($($record.commit)) compared with build **$BuildVersion** ($head)."
     if ($changed.Count)
     {
-        $artifact = "$name-attestation-$ReleaseVersion-unsigned"
-        $replacement = "$name-$ReleaseVersion-x64-attestation-unsigned.cab"
+        $artifact = "$name-attestation-$BuildVersion-unsigned"
+        $replacement = "$name-$BuildVersion-x64-attestation-unsigned.cab"
         $message = "Stable release blocked. Driver $($set.Version) is outdated. Submit $replacement for Microsoft signing."
         $lines = @($message, '', $comparison, '', '### Changed files', '')
         $lines += @($changed | ForEach-Object { '    ' + $_ })
         $lines += @('', '### How to release', '',
             "1. Download **$artifact** from this run's artifacts.",
             "2. Submit **$replacement** to Microsoft Partner Center.",
-            "3. Commit the returned ZIP unchanged in **signed-drivers/$ReleaseVersion/** on master.",
+            "3. Commit the returned ZIP unchanged in **signed-drivers/$BuildVersion/** on master.",
             '4. Run the workflow again on master with the signed Stable release option checked.')
         Write-Report 'Signed driver is outdated' $lines -Failed
         throw "$message Changed files: $($changed -join ', ')."
@@ -181,7 +203,7 @@ try
     }
     $label = "$name-$($set.Version)-x64-Microsoft"
     $output = Join-Path $runs[0].FullName 'output'
-    $directory = Join-Path $root "artifacts/signed-release/$ReleaseVersion"
+    $directory = Join-Path $root "artifacts/signed-release/$BuildVersion"
     New-Item -ItemType Directory -Path $directory -Force | Out-Null
     foreach ($file in "$label.zip", "$label.json")
     {
@@ -198,8 +220,9 @@ try
     {
         "directory=$directory" >> $env:GITHUB_OUTPUT
         "driverVersion=$($set.Version)" >> $env:GITHUB_OUTPUT
+        "releaseTag=$releaseTag" >> $env:GITHUB_OUTPUT
     }
-    Write-Host "Signed release $ReleaseVersion with driver $($set.Version): $directory"
+    Write-Host "Signed release $releaseTag with driver $($set.Version): $directory"
 }
 finally
 {

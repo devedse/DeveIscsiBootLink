@@ -35,7 +35,7 @@ Windows 11 x64 24H2 and 25H2 clients are the initial targets. Local builds requi
 Choose a fresh four-part version for each build. Outputs are under `artifacts/out/<configuration>/<version>`. Pushes and pull requests run the policy and registration tests, compile both x64 configurations with warnings treated as errors, check native symbols, run InfVerif /h and Inf2Cat and validate the submission CAB. Every Release build additionally creates a disposable lab signature, installs the resulting archive into a synthetic SYSTEM hive, verifies rollback and tests rejection by the publisher import path. CI never loads the driver.
 
 The [GitHubActionsBuilds](.github/workflows/githubactionsbuilds.yml) workflow numbers every build from one counter (`v1-build-number-N` tags): build N is version `1.0.N` (driver version
-`1.0.N.0`; a re-run gets `1.0.N.1`). Every push to a branch publishes a test-signed prerelease: beta from master, alpha from other branches. A Stable release with a Microsoft-signed driver is built only by hand: commit the signed set under [signed-drivers/](signed-drivers/README.md) on master, then run the workflow on master with *signed_release* ticked.
+`1.0.N.0`; a re-run gets `1.0.N.1`). Every push to a branch publishes a test-signed prerelease: beta from master, alpha from other branches. A Stable release with a Microsoft-signed driver is built only by hand: commit the signed set under [signed-drivers/](signed-drivers/README.md) on master, then run the workflow on master with *signed_release* ticked. It gets the version of its driver: the signed driver of `1.0.N-beta` is released as `1.0.N`.
 
 | File | Purpose |
 | --- | --- |

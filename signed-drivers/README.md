@@ -22,11 +22,12 @@ signed-drivers/
    `signed-drivers/1.0.25.0/`), put the downloaded zip in it unchanged,
    and push to master. The push builds only the usual beta release; it never builds a Stable one.
 4. **Release it.** When you want the Stable release, run the workflow by hand on master: Actions,
-   "GitHubActionsBuilds", Run workflow, branch `master`, tick *signed_release*. That run builds the Stable release
-   `<new version>` from master's installation scripts and documentation and the newest set here (the driver keeps its
-   own version), and **publishes it at once** as the latest release. The run makes no beta release.
+   "GitHubActionsBuilds", Run workflow, branch `master`, tick *signed_release*. That run takes the newest set here
+   plus master's installation scripts and documentation, and **publishes it at once** as the latest release, under the
+   driver's own version: the driver of `1.0.25-beta` becomes Stable release `1.0.25`. The run makes no beta release.
 
-You can reuse the newest signed set for script or documentation changes while the driver sources still match.
+Each driver version is released once. The run stops if its Stable release already exists, so it never replaces files
+people may have downloaded. A next Stable release needs a newly signed driver version.
 
 ## If the workflow says “Signed driver is outdated”
 

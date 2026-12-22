@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       signed_release:
-        description: 'Also publish a signed Stable release from the newest set in signed-drivers/ (master only)'
+        description: 'Also publish the newest set in signed-drivers/ as the Stable release of that driver version (master only)'
         type: boolean
         default: false
 permissions:
@@ -193,7 +193,8 @@ jobs:
   # A signed Stable release: the newest Microsoft-signed set in signed-drivers/, verified against the unsigned
   # submission CI built for it. Only when a maintainer runs the workflow by hand on master with signed_release
   # ticked; pushes never build one, not even one that adds a set. No secret is involved: the driver is already
-  # signed, and build/Import-Signed.ps1 refuses it if the driver sources changed since it was built.
+  # signed, and build/Import-Signed.ps1 refuses it if the driver sources changed since it was built. The release gets the
+  # driver's version (1.0.1-beta becomes 1.0.1), not this run's; build/Build-SignedRelease.ps1 refuses a second one.
   signed_release:
     needs: [generate_version_number, package]
     if: github.event_name == 'workflow_dispatch' && inputs.signed_release
@@ -205,6 +206,7 @@ jobs:
       VERSION: ${{ needs.generate_version_number.outputs.version }}
     outputs:
       driverVersion: ${{ steps.assemble.outputs.driverVersion }}
+      releaseTag: ${{ steps.assemble.outputs.releaseTag }}
     steps:
       - name: Signed releases come from master only
         if: github.ref != 'refs/heads/master'
@@ -220,7 +222,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./build/Build-SignedRelease.ps1 -ReleaseVersion $env:VERSION
+        run: ./build/Build-SignedRelease.ps1 -BuildVersion $env:VERSION
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: DeveIscsiBootLink-production-${{ env.VERSION }}
@@ -233,8 +235,8 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.generate_version_number.outputs.version }}
-      DISPLAY_VERSION: ${{ needs.generate_version_number.outputs.display }}
       DRIVER_VERSION: ${{ needs.signed_release.outputs.driverVersion }}
+      RELEASE_TAG: ${{ needs.signed_release.outputs.releaseTag }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -245,14 +247,14 @@ jobs:
         run: sha256sum -c SHA256SUMS.txt
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ env.DISPLAY_VERSION }}
+          tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
-          name: DeveIscsiBootLink ${{ env.DISPLAY_VERSION }} (driver ${{ env.DRIVER_VERSION }})
+          name: DeveIscsiBootLink ${{ env.RELEASE_TAG }}
           draft: false
           prerelease: false
           make_latest: true
           generate_release_notes: true
-          body: 'Stable release. The driver (version ${{ env.DRIVER_VERSION }}) is signed by Microsoft (attestation), so no test mode is needed. Experimental, boot-critical software for an iSCSI boot disk on a USB Ethernet adapter: read docs/Lab.md and docs/Driver.md before installing, and keep an independent recovery path. The installation scripts and documentation are those of this build. The Microsoft JSON is the build record: source commit, submission and returned archive hashes, publisher and package hash.'
+          body: 'Stable release. The driver (version ${{ env.DRIVER_VERSION }}) is signed by Microsoft (attestation), so no test mode is needed. Experimental, boot-critical software for an iSCSI boot disk on a USB Ethernet adapter: read docs/Lab.md and docs/Driver.md before installing, and keep an independent recovery path. This is the driver of the ${{ env.RELEASE_TAG }} beta, unchanged except for the added signature. The installation scripts and documentation are from the tagged commit. The Microsoft JSON is the build record: source commit, submission and returned archive hashes, publisher and package hash.'
           files: |
             release/*-Microsoft.zip
             release/*-Microsoft.json
